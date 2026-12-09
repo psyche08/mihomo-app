@@ -251,11 +251,13 @@ bytes to the daemon through XPC.
   watches its daemon parent PID so a daemon crash triggers DNS restoration and
   self-termination.
 - Repeated child failures use bounded exponential backoff and open a circuit
-  after six short-lived failures instead of looping indefinitely. The Mihomo
-  child's circuit retries half-open at one to five minutes, and the observer's
-  protective stop restarts the child under the same backoff; only an explicit
-  stop ends its supervision. Until the restarted runtime is observed ready,
-  system DNS stays on the physical resolvers and TUN routes stay withdrawn.
+  after six short-lived failures instead of looping indefinitely. Both the
+  agent's and the Mihomo child's circuits retry half-open at one to five
+  minutes, and the observer's protective stop restarts the Mihomo child under
+  the same backoff; only an explicit stop ends supervision. An open agent
+  circuit first proves the same safe state as an explicit stop. Until a
+  restarted runtime is observed ready, system DNS stays on the physical
+  resolvers and TUN routes stay withdrawn.
 
 ## App Proxy code access
 

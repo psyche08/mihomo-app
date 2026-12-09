@@ -19,9 +19,12 @@ final class AgentSupervisor: @unchecked Sendable {
     private var startedAt: Date?
     private var expectedHealthGeneration: String?
     private var verifiedStoppedHealth: NetworkConsistencyHealth?
-    private var desiredRunning = false
-    private var circuitOpen = false
-    private var restartBackoff = RestartBackoffPolicy()
+    /// Intent, backoff, circuit and the one pending restart. Only `stop()`
+    /// ends supervision; an open circuit retries half-open.
+    private var supervision = SupervisedRestartState()
+    /// Runs automatic recovery the daemon did not request: an open circuit's
+    /// safe-network restore and its half-open launch. See `setRecoveryExclusion`.
+    private var recoveryExclusion: (() -> Void) -> Void = { $0() }
 
     init(
         agentPath: String = "/Library/Application Support/Mihomo App/mihomo-agent",
@@ -64,11 +67,18 @@ final class AgentSupervisor: @unchecked Sendable {
         (try? ProxyConfiguration.load(path: configPath).resumesEnhancedTUN) ?? false
     }
 
+    /// The daemon passes its mutation lock, so an open circuit's restore and
+    /// half-open launch never interleave with a control request, a profile
+    /// transaction or a component update. Every such request that changes the
+    /// runtime starts or stops the agent first, which supersedes that work.
+    /// Ordinary backoff restarts still run on the agent queue, as before.
+    func setRecoveryExclusion(_ run: @escaping (() -> Void) -> Void) {
+        queue.sync { recoveryExclusion = run }
+    }
+
     func start() throws {
         try queue.sync {
-            desiredRunning = true
-            circuitOpen = false
-            restartBackoff.reset()
+            supervision.start()
             if process?.isRunning == true {
                 ServiceLog.info("event=agent_start_skipped reason=already_running")
                 return
@@ -77,54 +87,64 @@ final class AgentSupervisor: @unchecked Sendable {
         }
     }
 
+    /// An explicit stop: ends supervision, including a pending restart or an
+    /// open circuit's half-open attempt.
     @discardableResult
     func stop() -> Bool {
         queue.sync {
-            desiredRunning = false
-            circuitOpen = false
-            restartBackoff.reset()
+            supervision.stop()
             verifiedStoppedHealth = nil
-            guard let process, process.isRunning else {
-                let orphanStopped = stopOwnedAgentFromPIDFile()
-                self.process = nil
-                startedAt = nil
-                expectedHealthGeneration = nil
-                do { try ownedTUN?.deactivate() } catch { return false }
-                ServiceLog.info("event=agent_stop_completed running=false")
-                return orphanStopped
-            }
-            ServiceLog.info("event=agent_stop_started pid=\(process.processIdentifier)")
-            process.terminate()
-            let terminateDeadline = Date().addingTimeInterval(Self.terminateGrace)
-            while process.isRunning, Date() < terminateDeadline {
-                usleep(50_000)
-            }
-            if process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
-                let killDeadline = Date().addingTimeInterval(Self.killGrace)
-                while process.isRunning, Date() < killDeadline {
-                    usleep(50_000)
-                }
-            }
-            guard !process.isRunning else {
-                ServiceLog.error("event=agent_stop_completed running=true")
-                return false
-            }
+            return terminateLocked()
+        }
+    }
+
+    /// Ends the current child and removes the owned TUN state without changing
+    /// supervision. Call on `queue`.
+    private func terminateLocked() -> Bool {
+        guard let process, process.isRunning else {
+            let orphanStopped = stopOwnedAgentFromPIDFile()
             self.process = nil
             startedAt = nil
             expectedHealthGeneration = nil
-            removeAgentPIDIfMatching(process.processIdentifier)
             do { try ownedTUN?.deactivate() } catch { return false }
             ServiceLog.info("event=agent_stop_completed running=false")
-            return true
+            return orphanStopped
         }
+        ServiceLog.info("event=agent_stop_started pid=\(process.processIdentifier)")
+        process.terminate()
+        let terminateDeadline = Date().addingTimeInterval(Self.terminateGrace)
+        while process.isRunning, Date() < terminateDeadline {
+            usleep(50_000)
+        }
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(Self.killGrace)
+            while process.isRunning, Date() < killDeadline {
+                usleep(50_000)
+            }
+        }
+        guard !process.isRunning else {
+            ServiceLog.error("event=agent_stop_completed running=true")
+            return false
+        }
+        self.process = nil
+        startedAt = nil
+        expectedHealthGeneration = nil
+        removeAgentPIDIfMatching(process.processIdentifier)
+        do { try ownedTUN?.deactivate() } catch { return false }
+        ServiceLog.info("event=agent_stop_completed running=false")
+        return true
     }
 
     /// Stops the supervised agent, removes an orphaned managed Mihomo process,
     /// restores only a legacy root-owned system-DNS backup when one exists, and
     /// inspects live state without consulting the six-second health cache.
     func stopAndRestoreVerified() -> Bool {
-        var stopRequested = stop()
+        restoreVerified(stopRequested: stop())
+    }
+
+    private func restoreVerified(stopRequested initialStopRequested: Bool) -> Bool {
+        var stopRequested = initialStopRequested
         guard let configuration = try? ProxyConfiguration.load(path: configPath) else {
             ServiceLog.error(
                 "event=network_restore_verification result=failed blockers=configuration"
@@ -346,37 +366,21 @@ final class AgentSupervisor: @unchecked Sendable {
                 self.process = nil
                 do { try self.ownedTUN?.deactivate() }
                 catch {
-                    self.desiredRunning = false
+                    // Routes may still point at the dead child: never relaunch.
+                    self.supervision.stop()
                     ServiceLog.error("event=owned_tun_cleanup result=failed")
                 }
                 self.startedAt = nil
                 self.expectedHealthGeneration = nil
                 self.removeAgentPIDIfMatching(terminated.processIdentifier)
                 let reason = terminated.terminationReason == .uncaughtSignal ? "signal" : "exit"
-                let decision = self.desiredRunning
-                    ? self.restartBackoff.recordFailure(runtimeMilliseconds: runtime)
-                    : nil
-                if case .some(.open) = decision {
-                    self.circuitOpen = true
-                    self.desiredRunning = false
-                }
+                let plan = self.supervision.childExited(runtimeMilliseconds: runtime)
                 ServiceLog.error(
                     "event=agent_exited pid=\(terminated.processIdentifier) reason=\(reason) " +
                     "status=\(terminated.terminationStatus) runtime_ms=\(runtime) " +
-                    "restart=\(self.desiredRunning)"
+                    "restart=\(plan != .stay)"
                 )
-                switch decision {
-                case let .retry(delayMilliseconds, failures):
-                    self.scheduleRestartLocked(
-                        delayMilliseconds: delayMilliseconds,
-                        failures: failures
-                    )
-                case let .open(failures):
-                    ServiceLog.error("event=agent_circuit_open failures=\(failures)")
-                    self.restoreSafeNetworkAfterCircuitOpen()
-                case nil:
-                    break
-                }
+                self.followLocked(plan)
             }
         }
         try child.run()
@@ -403,41 +407,83 @@ final class AgentSupervisor: @unchecked Sendable {
         ServiceLog.info("event=agent_process_started pid=\(child.processIdentifier)")
     }
 
-    private func scheduleRestartLocked(delayMilliseconds: Int, failures: Int) {
-        guard desiredRunning, !circuitOpen, process == nil else { return }
-        ServiceLog.info(
-            "event=agent_restart_scheduled delay_ms=\(delayMilliseconds) failures=\(failures)"
-        )
-        queue.asyncAfter(deadline: .now() + .milliseconds(delayMilliseconds)) { [weak self] in
-            guard let self, self.desiredRunning, !self.circuitOpen, self.process == nil else { return }
-            do {
-                try self.launchLocked()
-            } catch {
-                ServiceLog.error("event=agent_restart_failed reason=launch_failed")
-                switch self.restartBackoff.recordFailure(runtimeMilliseconds: 0) {
-                case let .retry(nextDelayMilliseconds, nextFailures):
-                    self.scheduleRestartLocked(
-                        delayMilliseconds: nextDelayMilliseconds,
-                        failures: nextFailures
-                    )
-                case let .open(nextFailures):
-                    self.circuitOpen = true
-                    self.desiredRunning = false
-                    ServiceLog.error("event=agent_circuit_open failures=\(nextFailures)")
-                    self.restoreSafeNetworkAfterCircuitOpen()
+    private func followLocked(_ plan: SupervisedRestartState.ExitPlan) {
+        switch plan {
+        case .stay:
+            break
+        case let .retry(delayMilliseconds, failures, token):
+            ServiceLog.info(
+                "event=agent_restart_scheduled delay_ms=\(delayMilliseconds) failures=\(failures)"
+            )
+            queue.asyncAfter(deadline: .now() + .milliseconds(delayMilliseconds)) { [weak self] in
+                self?.runScheduledRestartLocked(token: token)
+            }
+        case let .openCircuit(failures, epoch, retryDelayMilliseconds):
+            ServiceLog.error(
+                "event=agent_circuit_open failures=\(failures) retry_ms=\(retryDelayMilliseconds)"
+            )
+            restoreSafeNetworkAfterCircuitOpen(epoch: epoch)
+        }
+    }
+
+    private func runScheduledRestartLocked(token: UInt64) {
+        guard let attempt = supervision.beginScheduledRestart(
+            token: token,
+            childRunning: process != nil
+        ) else { return }
+        if attempt.halfOpen {
+            ServiceLog.info("event=agent_circuit_half_open failures=\(attempt.failures)")
+        }
+        do {
+            try launchLocked()
+        } catch {
+            ServiceLog.error("event=agent_restart_failed reason=launch_failed")
+            followLocked(supervision.launchFailed())
+        }
+    }
+
+    /// An open circuit leaves the network in the verified safe state an
+    /// explicit stop proves, but keeps supervision armed: once restored, the
+    /// half-open attempt is scheduled. A start or stop since the circuit
+    /// opened supersedes both steps.
+    private func restoreSafeNetworkAfterCircuitOpen(epoch: UInt64) {
+        let exclusive = recoveryExclusion
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            exclusive {
+                guard let self else { return }
+                let stopRequested: Bool? = self.queue.sync {
+                    guard self.supervision.isCurrentCircuit(epoch) else { return nil }
+                    self.verifiedStoppedHealth = nil
+                    return self.terminateLocked()
                 }
+                guard let stopRequested else {
+                    ServiceLog.info("event=agent_circuit_restore result=superseded")
+                    return
+                }
+                let restored = self.restoreVerified(stopRequested: stopRequested)
+                ServiceLog.info(
+                    "event=agent_circuit_restore result=" +
+                    (restored ? "success" : "restore_unconfirmed")
+                )
+                self.queue.sync { self.scheduleHalfOpenLocked(epoch: epoch) }
             }
         }
     }
 
-    private func restoreSafeNetworkAfterCircuitOpen() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self else { return }
-            let restored = self.stopAndRestoreVerified()
-            ServiceLog.info(
-                "event=agent_circuit_restore result=" +
-                (restored ? "success" : "restore_unconfirmed")
-            )
+    private func scheduleHalfOpenLocked(epoch: UInt64) {
+        guard process == nil, let plan = supervision.circuitRestored(epoch: epoch) else { return }
+        ServiceLog.info(
+            "event=agent_restart_scheduled delay_ms=\(plan.delayMilliseconds) " +
+            "failures=\(plan.failures) half_open=true"
+        )
+        let exclusive = recoveryExclusion
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + .milliseconds(plan.delayMilliseconds)
+        ) { [weak self] in
+            exclusive {
+                guard let self else { return }
+                self.queue.sync { self.runScheduledRestartLocked(token: plan.token) }
+            }
         }
     }
 

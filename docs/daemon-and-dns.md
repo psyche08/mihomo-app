@@ -614,13 +614,24 @@ and writes a mode-`0600` migration marker; later starts preserve aggregate logs.
 
 The daemon's agent supervisor and the agent's Mihomo supervisor restart failed
 children with exponential delays from one to thirty seconds. Six consecutive
-short-lived failures open a circuit instead of creating a restart storm. An
-agent circuit runs the verified stop path, which removes its TUN state and
-restores any owned system DNS. A Mihomo circuit does not end supervision: it
-retries half-open after one minute (`mihomo_circuit_open retry_ms=`,
-`mihomo_circuit_half_open`), doubling per attempt that fails again up to five
-minutes. A process that remains healthy for sixty seconds resets the failure
-sequence.
+short-lived failures open a circuit instead of creating a restart storm. A
+circuit does not end supervision: it retries half-open after one minute,
+doubling per attempt that fails again up to five minutes. A process that
+remains healthy for sixty seconds resets the failure sequence.
+
+A Mihomo circuit logs `mihomo_circuit_open retry_ms=` and
+`mihomo_circuit_half_open`. An agent circuit (`agent_circuit_open retry_ms=`)
+first runs the same verified restore an explicit stop runs: TUN state removed,
+any owned system DNS restored and checked (`agent_circuit_restore`). Then it
+schedules the half-open launch (`agent_restart_scheduled … half_open=true`,
+`agent_circuit_half_open`). The restore and the launch take the daemon's
+mutation lock, so they never interleave with a control request, a profile
+transaction or a component update. Each of those starts or stops the agent
+first, which cancels the pending attempt (`agent_circuit_restore
+result=superseded`). While the attempt is pending the agent is not running:
+status reports `agent_running=false`, and a component update leaves the agent
+stopped as it would after an explicit stop. An explicit start launches at once.
+An agent whose owned TUN could not be cleaned up is still never relaunched.
 
 Tray-state health is passive: it consumes only the agent observer's fresh
 snapshot, or the exact safely-stopped result already proved by the restore

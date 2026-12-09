@@ -915,6 +915,25 @@ reports the runtime unavailable with the network safely restored; that state
 lasts only until the restarted runtime is ready. Repeated short-lived exits add `mihomo_circuit_open
 failures=… retry_ms=…` and, when the delay expires, `mihomo_circuit_half_open`.
 
+The daemon handles an agent that keeps exiting in the same way. In
+`mihomo-daemon.log`:
+
+```text
+event=agent_exited pid=… reason=… status=… runtime_ms=… restart=true
+event=agent_circuit_open failures=6 retry_ms=60000
+event=agent_stop_completed running=false
+event=network_restore_verification result=success attempts=…
+event=agent_circuit_restore result=success
+event=agent_restart_scheduled delay_ms=60000 failures=6 half_open=true
+event=agent_circuit_half_open failures=6
+event=agent_process_started pid=…
+```
+
+A failed attempt reopens the circuit with `retry_ms` doubled, up to 300000.
+`mihomoboxctl start` launches at once; `mihomoboxctl stop`, a profile change or
+a component update cancels the pending attempt (`agent_circuit_restore
+result=superseded` if the restore had not run yet).
+
 ### MTTA DNS Proxy
 
 A corporate DNS Proxy provider (`NEDNSProxyProvider`) such as MTTA
