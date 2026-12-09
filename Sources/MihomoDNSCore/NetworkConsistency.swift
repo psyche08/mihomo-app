@@ -178,28 +178,54 @@ enum RuntimeRecoveryDecision: Equatable {
     case failed
 }
 
+/// Decides when the observer restarts an Enhanced runtime that stopped being
+/// ready, and when it gives up on one recovery.
+///
+/// A failed recovery rolls system DNS back to the physical resolvers, so the
+/// network is no longer owned afterwards. The policy then stays responsible
+/// for the runtime (`restorePending`) until it is ready again: a replacement
+/// child that never becomes ready is still recovered, at an interval that
+/// doubles per failed recovery up to `maximumRestartInterval`. Without this,
+/// rollback left nothing watching the runtime and it stayed down for good.
 struct RuntimeRecoveryPolicy {
     private(set) var deadlineNanoseconds: UInt64?
     private(set) var restartNotBeforeNanoseconds: UInt64?
     private(set) var consecutiveFailures = 0
+    /// A recovery failed and the network was rolled back; cleared only when
+    /// the runtime is ready again.
+    private(set) var restorePending = false
+    /// Recoveries that failed since the runtime was last ready.
+    private(set) var failedRecoveries = 0
     let graceNanoseconds: UInt64
     let requiredFailures: Int
     let minimumRestartIntervalNanoseconds: UInt64
+    let maximumRestartIntervalNanoseconds: UInt64
 
-    init(graceSeconds: UInt64 = 8, requiredFailures: Int = 3, minimumRestartIntervalSeconds: UInt64 = 60) {
+    init(
+        graceSeconds: UInt64 = 8,
+        requiredFailures: Int = 3,
+        minimumRestartIntervalSeconds: UInt64 = 60,
+        maximumRestartIntervalSeconds: UInt64 = 300
+    ) {
         graceNanoseconds = graceSeconds * 1_000_000_000
         self.requiredFailures = max(1, requiredFailures)
         minimumRestartIntervalNanoseconds = minimumRestartIntervalSeconds * 1_000_000_000
+        maximumRestartIntervalNanoseconds = max(
+            minimumRestartIntervalNanoseconds,
+            maximumRestartIntervalSeconds * 1_000_000_000
+        )
     }
 
     mutating func decide(runtimeReady: Bool, networkOwned: Bool, nowNanoseconds: UInt64) -> RuntimeRecoveryDecision {
         if runtimeReady {
-            let recovered = deadlineNanoseconds != nil
+            let recovered = deadlineNanoseconds != nil || restorePending
             deadlineNanoseconds = nil
             consecutiveFailures = 0
+            restorePending = false
+            failedRecoveries = 0
             return recovered ? .recovered : .none
         }
-        guard networkOwned else {
+        guard networkOwned || restorePending else {
             deadlineNanoseconds = nil
             consecutiveFailures = 0
             return .none
@@ -210,6 +236,8 @@ struct RuntimeRecoveryPolicy {
             }
             self.deadlineNanoseconds = nil
             consecutiveFailures = 0
+            restorePending = true
+            failedRecoveries += 1
             return .failed
         }
         // A single successful probe (or the route disappearing during restart)
@@ -225,8 +253,19 @@ struct RuntimeRecoveryPolicy {
         }
         consecutiveFailures = 0
         deadlineNanoseconds = nowNanoseconds &+ graceNanoseconds
-        restartNotBeforeNanoseconds = nowNanoseconds &+ minimumRestartIntervalNanoseconds
+        restartNotBeforeNanoseconds = nowNanoseconds &+ restartIntervalNanoseconds
         return .start
+    }
+
+    /// The minimum interval, doubled for every recovery that failed since the
+    /// runtime was last ready, capped at the maximum.
+    private var restartIntervalNanoseconds: UInt64 {
+        let shift = UInt64(min(failedRecoveries, 32))
+        let scaled = minimumRestartIntervalNanoseconds << shift
+        guard (scaled >> shift) == minimumRestartIntervalNanoseconds else {
+            return maximumRestartIntervalNanoseconds
+        }
+        return min(scaled, maximumRestartIntervalNanoseconds)
     }
 }
 
@@ -1372,15 +1411,25 @@ public final class NetworkConsistencyController: @unchecked Sendable {
             ServiceLog.info("event=network_drift_recovered")
         case .failed:
             safetyState.setRuntimeReady(false)
+            invalidateEgressMeasurement()
+            // The first failure still owns the network and rolls it back. A
+            // later one (the policy keeps recovering until the runtime is
+            // ready) finds system DNS already on the physical resolvers.
             if networkOwned {
-                invalidateEgressMeasurement()
                 restoreSafeNetwork(source: "runtime_unhealthy", scope: .runtimeRollback)
                 MihomoRuntimeInspector.flushMihomoDNSCaches(configuration: configuration)
                 DNSCacheMaintenance.flushSystemCaches()
-                unsafeRuntimeHandler()
-                action = "rollback_safe"
-                changed = true
             }
+            ServiceLog.error(
+                "event=runtime_recovery_failed action=protective_stop " +
+                "failed_recoveries=\(recoveryPolicy.failedRecoveries) network_owned=\(networkOwned)"
+            )
+            // A protective stop: the supervisor ends this child and starts a
+            // fresh one under its backoff. DNS is re-acquired only once the
+            // observer sees that runtime ready.
+            unsafeRuntimeHandler()
+            action = "rollback_safe"
+            changed = true
         }
 
         // Egress is only meaningful when the complete Enhanced TUN path is up:

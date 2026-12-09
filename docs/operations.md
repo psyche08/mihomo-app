@@ -893,6 +893,28 @@ Recovery starts after three consecutive failures. TUN-off standby does not
 accrue those failures. Health is not proof of Internet reachability;
 acceptance must still exercise actual DNS and HTTPS.
 
+A recovery that does not finish within eight seconds rolls system DNS back and
+ends the kernel protectively; the agent then restarts it by itself. In
+`mihomo-agent.log` that sequence reads:
+
+```text
+event=mihomo_recovery_requested action=restart pid=…
+event=network_drift_detected action=recover_runtime controller_ready=false …
+event=system_dns_restored changed=true
+event=runtime_recovery_failed action=protective_stop failed_recoveries=1 network_owned=true
+event=mihomo_exited pid=… reason=signal status=9 runtime_ms=… restart=true cause=protective_stop
+event=mihomo_protective_stop pid=… result=killed
+event=mihomo_restart_scheduled delay_ms=… failures=…
+event=mihomo_started pid=…
+event=network_drift_recovered
+```
+
+`restart=false` appears only after an explicit stop: agent shutdown or a
+profile reload. While the replacement is not ready, `mihomoboxctl status`
+reports the runtime unavailable with the network safely restored; that state
+lasts only until the restarted runtime is ready. Repeated short-lived exits add `mihomo_circuit_open
+failures=… retry_ms=…` and, when the delay expires, `mihomo_circuit_half_open`.
+
 ### MTTA DNS Proxy
 
 A corporate DNS Proxy provider (`NEDNSProxyProvider`) such as MTTA

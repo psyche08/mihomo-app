@@ -14,35 +14,84 @@ public enum MihomoSupervisorError: Error, CustomStringConvertible {
     }
 }
 
+/// Why the supervisor ended a child itself, recorded before the signal so the
+/// exit line names it.
+private enum MihomoTerminationCause: String {
+    /// `requestRecovery()`: SIGTERM so the child restarts.
+    case recovery
+    /// `protectiveStop()`: the observer gave up waiting for a recovery.
+    case protectiveStop = "protective_stop"
+}
+
+/// The next automatic launch: its delay, the failure count it follows, and
+/// whether this failure opened the circuit.
+private struct MihomoRestartPlan {
+    let delayMilliseconds: Int
+    let failures: Int
+    let opensCircuit: Bool
+}
+
 public final class MihomoSupervisor: @unchecked Sendable {
     private let configuration: MihomoProcessConfiguration
     private let ownedTUN: DaemonOwnedTUN?
     private let logWriter: RotatingFileWriter
+    /// Guards the state below. Never held across a wait or a launch.
     private let lock = NSLock()
+    /// Serializes `start()`, `stop()`, `protectiveStop()` and scheduled
+    /// launches. An explicit stop therefore always lands after a launch that
+    /// was already running, and ends that child too.
+    private let lifecycleLock = NSLock()
     private let restartQueue = DispatchQueue(label: "dev.linsheng.mihomo-app.restart")
+    private let terminationGraceSeconds: TimeInterval
     private var process: Process?
-    private var restartWorkItem: DispatchWorkItem?
     private var startedAt: Date?
-    private var stopping = false
+    /// Set by `stop()` (agent shutdown, the first half of a profile reload)
+    /// and cleared only by `start()`. While it is set nothing automatic may
+    /// launch a child. A protective stop never sets it.
+    private var explicitlyStopped = false
+    /// The last failure opened the circuit: the pending restart is a
+    /// half-open attempt after the longer circuit delay.
     private var circuitOpen = false
     private var restartBackoff: RestartBackoffPolicy
+    /// Token of the one scheduled restart, nil when none is pending. A block
+    /// whose token no longer matches (stop or start ran since) does nothing.
+    private var pendingRestartToken: UInt64?
+    private var nextRestartToken: UInt64 = 0
+    private var terminationCause: (pid: Int32, cause: MihomoTerminationCause)?
 
-    public init(configuration: MihomoProcessConfiguration, ownedTUN: DaemonOwnedTUN? = nil) {
+    public convenience init(configuration: MihomoProcessConfiguration, ownedTUN: DaemonOwnedTUN? = nil) {
+        self.init(
+            configuration: configuration,
+            ownedTUN: ownedTUN,
+            restartBackoff: RestartBackoffPolicy(
+                baseDelayMilliseconds: configuration.restartDelayMilliseconds
+            ),
+            terminationGraceSeconds: 3
+        )
+    }
+
+    init(
+        configuration: MihomoProcessConfiguration,
+        ownedTUN: DaemonOwnedTUN?,
+        restartBackoff: RestartBackoffPolicy,
+        terminationGraceSeconds: TimeInterval
+    ) {
         self.configuration = configuration
         self.ownedTUN = ownedTUN
+        self.restartBackoff = restartBackoff
+        self.terminationGraceSeconds = max(0, terminationGraceSeconds)
         logWriter = RotatingFileWriter(path: configuration.logPath)
-        restartBackoff = RestartBackoffPolicy(
-            baseDelayMilliseconds: configuration.restartDelayMilliseconds
-        )
         ownedTUN?.bindKernel { [weak self] in
             guard let self else { return nil }
             self.lock.lock(); defer { self.lock.unlock() }
-            guard !self.stopping, let child = self.process, child.isRunning else { return nil }
+            guard !self.explicitlyStopped, let child = self.process, child.isRunning else { return nil }
             return child.processIdentifier
         }
     }
 
     public func start() throws {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         guard FileManager.default.isExecutableFile(atPath: configuration.binaryPath) else {
             throw MihomoSupervisorError.binaryMissing(configuration.binaryPath)
         }
@@ -52,30 +101,29 @@ public final class MihomoSupervisor: @unchecked Sendable {
         Self.stopOwnedProcess(configuration: configuration)
         try SanitizedProcessLogMigration.prepare(logPath: configuration.logPath)
         lock.lock()
-        stopping = false
+        explicitlyStopped = false
         circuitOpen = false
+        pendingRestartToken = nil
         restartBackoff.reset()
         lock.unlock()
         try launch()
     }
 
+    /// Ends supervision: agent shutdown, or the first half of a profile
+    /// reload. Nothing restarts the child until `start()` runs again — not a
+    /// pending restart, a half-open circuit attempt, `requestRecovery()` or
+    /// `protectiveStop()`.
     public func stop() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         lock.lock()
-        stopping = true
-        restartWorkItem?.cancel()
-        restartWorkItem = nil
+        explicitlyStopped = true
+        pendingRestartToken = nil
         let active = process
         lock.unlock()
 
-        if let active, active.isRunning {
-            active.terminate()
-            let deadline = Date().addingTimeInterval(3)
-            while active.isRunning && Date() < deadline {
-                usleep(50_000)
-            }
-            if active.isRunning {
-                kill(active.processIdentifier, SIGKILL)
-            }
+        if let active {
+            _ = terminate(active)
         }
         try? FileManager.default.removeItem(atPath: configuration.pidPath)
         lock.lock()
@@ -87,15 +135,62 @@ public final class MihomoSupervisor: @unchecked Sendable {
         _ = logWriter.flush()
     }
 
-    public func requestRecovery() {
+    /// Ends a child that the consistency observer gave up on: a recovery did
+    /// not bring the runtime back within its grace window, and the observer
+    /// has already put system DNS back on the physical resolvers.
+    ///
+    /// This is not `stop()`. The supervisor stays armed: the exit counts as a
+    /// failure, and a fresh child starts under the same backoff and circuit
+    /// as after a crash, while DNS stays on the real resolvers until the
+    /// observer sees the new runtime ready.
+    public func protectiveStop() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         lock.lock()
-        guard !stopping, !circuitOpen else {
+        guard !explicitlyStopped else {
             lock.unlock()
             return
         }
         let active = process
-        let restartPending = restartWorkItem != nil
-        let failures = restartBackoff.consecutiveFailures
+        if let active {
+            terminationCause = (active.processIdentifier, .protectiveStop)
+        }
+        let restartPending = pendingRestartToken != nil
+        lock.unlock()
+
+        guard let active else {
+            ServiceLog.info("event=mihomo_protective_stop result=no_child restart_pending=\(restartPending)")
+            if !restartPending {
+                scheduleRecoveryStart()
+            }
+            return
+        }
+        let outcome = terminate(active)
+        ServiceLog.error(
+            "event=mihomo_protective_stop pid=\(active.processIdentifier) result=\(outcome.rawValue)"
+        )
+        // The termination handler may still be queued. Folding the exit in now
+        // is idempotent per PID and does not make the restart wait for it.
+        if !active.isRunning {
+            processTerminated(
+                pid: active.processIdentifier,
+                status: active.terminationStatus,
+                reason: active.terminationReason
+            )
+        }
+    }
+
+    public func requestRecovery() {
+        lock.lock()
+        guard !explicitlyStopped else {
+            lock.unlock()
+            return
+        }
+        let active = process
+        let restartPending = pendingRestartToken != nil
+        if let active, active.isRunning {
+            terminationCause = (active.processIdentifier, .recovery)
+        }
         lock.unlock()
 
         if let active, active.isRunning {
@@ -103,11 +198,10 @@ public final class MihomoSupervisor: @unchecked Sendable {
             active.terminate()
         } else if !restartPending {
             ServiceLog.info("event=mihomo_recovery_requested action=start")
-            scheduleRestart(
-                delayMilliseconds: configuration.restartDelayMilliseconds,
-                failures: failures
-            )
+            scheduleRecoveryStart()
         }
+        // Otherwise a restart (possibly a half-open circuit attempt) is
+        // already scheduled.
     }
 
     /// Replaces only the child kernel while its owning agent and DNS bridges
@@ -118,6 +212,45 @@ public final class MihomoSupervisor: @unchecked Sendable {
         stop()
         try start()
         ServiceLog.info("event=mihomo_profile_reload phase=process_started")
+    }
+
+    /// The running child's PID, if any.
+    var runningChildPID: Int32? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let process, process.isRunning else { return nil }
+        return process.processIdentifier
+    }
+
+    var isRestartPending: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingRestartToken != nil
+    }
+
+    private enum TerminationOutcome: String {
+        case exited
+        case killed
+        case stillRunning = "still_running"
+    }
+
+    /// SIGTERM, a bounded grace, then SIGKILL and a short wait for it to land.
+    private func terminate(_ child: Process) -> TerminationOutcome {
+        guard child.isRunning else { return .exited }
+        child.terminate()
+        if Self.waitForExit(child, seconds: terminationGraceSeconds) {
+            return .exited
+        }
+        kill(child.processIdentifier, SIGKILL)
+        return Self.waitForExit(child, seconds: 2) ? .killed : .stillRunning
+    }
+
+    private static func waitForExit(_ child: Process, seconds: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while child.isRunning && Date() < deadline {
+            usleep(50_000)
+        }
+        return !child.isRunning
     }
 
     private func launch() throws {
@@ -215,76 +348,114 @@ public final class MihomoSupervisor: @unchecked Sendable {
         process = nil
         let runtimeMilliseconds = startedAt.map { max(0, Int(Date().timeIntervalSince($0) * 1_000)) }
         startedAt = nil
-        let shouldRestart = !stopping
-        let decision = shouldRestart
-            ? restartBackoff.recordFailure(runtimeMilliseconds: runtimeMilliseconds ?? 0)
+        let cause = terminationCause?.pid == pid ? terminationCause?.cause : nil
+        terminationCause = nil
+        let shouldRestart = !explicitlyStopped
+        let plan = shouldRestart
+            ? recordFailureLocked(runtimeMilliseconds: runtimeMilliseconds ?? 0)
             : nil
-        if case .some(.open) = decision {
-            circuitOpen = true
-        }
         lock.unlock()
         try? FileManager.default.removeItem(atPath: configuration.pidPath)
         do { try ownedTUN?.deactivate() }
         catch { ServiceLog.error("event=owned_tun_cleanup result=failed") }
         let reasonName = reason == .uncaughtSignal ? "signal" : "exit"
         let runtime = runtimeMilliseconds.map(String.init) ?? "unknown"
+        let causeField = cause.map { " cause=\($0.rawValue)" } ?? ""
         ServiceLog.error(
             "event=mihomo_exited pid=\(pid) reason=\(reasonName) status=\(status) " +
-            "runtime_ms=\(runtime) restart=\(shouldRestart)"
+            "runtime_ms=\(runtime) restart=\(shouldRestart)\(causeField)"
         )
-        switch decision {
-        case let .retry(delayMilliseconds, failures):
-            scheduleRestart(delayMilliseconds: delayMilliseconds, failures: failures)
-        case let .open(failures):
-            ServiceLog.error("event=mihomo_circuit_open failures=\(failures)")
-        case nil:
-            break
+        if let plan {
+            schedule(plan)
         }
     }
 
-    private func scheduleRestart(delayMilliseconds: Int, failures: Int) {
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            self.restartWorkItem = nil
-            let mayRestart = !self.stopping && self.process == nil
-            self.lock.unlock()
-            guard mayRestart else { return }
-            do {
-                try self.launch()
-            } catch {
-                ServiceLog.error("event=mihomo_restart_failed reason=launch_failed")
-                self.handleLaunchFailure()
-            }
+    /// Records one failure. An open circuit no longer ends supervision: it
+    /// replaces the short crash backoff with a longer half-open delay.
+    /// The caller holds `lock`.
+    private func recordFailureLocked(runtimeMilliseconds: Int) -> MihomoRestartPlan {
+        switch restartBackoff.recordFailure(runtimeMilliseconds: runtimeMilliseconds) {
+        case let .retry(delayMilliseconds, failures):
+            return MihomoRestartPlan(delayMilliseconds: delayMilliseconds, failures: failures, opensCircuit: false)
+        case let .open(failures):
+            circuitOpen = true
+            return MihomoRestartPlan(
+                delayMilliseconds: restartBackoff.circuitRetryDelayMilliseconds,
+                failures: failures,
+                opensCircuit: true
+            )
         }
+    }
+
+    private func schedule(_ plan: MihomoRestartPlan) {
+        if plan.opensCircuit {
+            ServiceLog.error(
+                "event=mihomo_circuit_open failures=\(plan.failures) retry_ms=\(plan.delayMilliseconds)"
+            )
+        }
+        scheduleRestart(delayMilliseconds: plan.delayMilliseconds, failures: plan.failures)
+    }
+
+    /// A start with no child to signal: after the base delay, or after the
+    /// circuit delay while the circuit is open.
+    private func scheduleRecoveryStart() {
         lock.lock()
-        guard !stopping, !circuitOpen, process == nil, restartWorkItem == nil else {
+        let delay = circuitOpen
+            ? restartBackoff.circuitRetryDelayMilliseconds
+            : restartBackoff.baseDelayMilliseconds
+        let failures = restartBackoff.consecutiveFailures
+        lock.unlock()
+        scheduleRestart(delayMilliseconds: delay, failures: failures)
+    }
+
+    private func scheduleRestart(delayMilliseconds: Int, failures: Int) {
+        lock.lock()
+        guard !explicitlyStopped, process == nil, pendingRestartToken == nil else {
             lock.unlock()
             return
         }
-        restartWorkItem = item
+        nextRestartToken &+= 1
+        let token = nextRestartToken
+        pendingRestartToken = token
         lock.unlock()
         ServiceLog.info(
             "event=mihomo_restart_scheduled delay_ms=\(delayMilliseconds) failures=\(failures)"
         )
-        restartQueue.asyncAfter(
-            deadline: .now() + .milliseconds(delayMilliseconds),
-            execute: item
-        )
+        restartQueue.asyncAfter(deadline: .now() + .milliseconds(delayMilliseconds)) { [weak self] in
+            self?.runScheduledRestart(token: token)
+        }
     }
 
-    private func handleLaunchFailure() {
+    private func runScheduledRestart(token: UInt64) {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         lock.lock()
-        let decision = restartBackoff.recordFailure(runtimeMilliseconds: 0)
-        if case .open = decision {
-            circuitOpen = true
+        guard pendingRestartToken == token else {
+            lock.unlock()
+            return
         }
+        pendingRestartToken = nil
+        guard !explicitlyStopped, process == nil else {
+            lock.unlock()
+            return
+        }
+        let halfOpen = circuitOpen
+        circuitOpen = false
+        let failures = restartBackoff.consecutiveFailures
         lock.unlock()
-        switch decision {
-        case let .retry(delayMilliseconds, failures):
-            scheduleRestart(delayMilliseconds: delayMilliseconds, failures: failures)
-        case let .open(failures):
-            ServiceLog.error("event=mihomo_circuit_open failures=\(failures)")
+        if halfOpen {
+            ServiceLog.info("event=mihomo_circuit_half_open failures=\(failures)")
+        }
+        do {
+            try launch()
+        } catch {
+            ServiceLog.error("event=mihomo_restart_failed reason=launch_failed")
+            lock.lock()
+            let plan = explicitlyStopped ? nil : recordFailureLocked(runtimeMilliseconds: 0)
+            lock.unlock()
+            if let plan {
+                schedule(plan)
+            }
         }
     }
 

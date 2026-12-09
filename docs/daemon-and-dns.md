@@ -532,6 +532,20 @@ does not vote for recovery. While the child restarts, the bridge (when bound)
 applies its original-DNS fallback policy and App Proxy `dns.resolve` requests
 fail closed.
 
+When the runtime is still not ready after those eight seconds, the observer
+restores system DNS to the physical resolvers and asks the supervisor for a
+protective stop (`runtime_recovery_failed action=protective_stop`). A
+protective stop is not an explicit stop: the supervisor sends SIGTERM, then
+SIGKILL after three seconds, counts the exit as a failure and starts a fresh
+child under the restart backoff below. The observer stays responsible for the
+runtime until it is ready again, even though system DNS is no longer owned, and
+repeats the recovery if the replacement does not become ready, at an interval
+that starts at sixty seconds and doubles per failed recovery up to five
+minutes. DNS is re-acquired through the bridge only once the observer sees the
+runtime ready (`network_drift_recovered`), so it stays on the real resolvers
+until then. Only an explicit stop (agent shutdown, profile reload) ends
+supervision ([decision](decisions.md#2026-12-09-a-protective-stop-keeps-the-mihomo-core-supervised)).
+
 The Fake-IP route is machine-wide evidence, not ownership proof. The agent
 records any tunnel already routing the probe range before it starts Mihomo and
 accepts a route only when the controller reports TUN enabled and the visible
@@ -602,8 +616,11 @@ The daemon's agent supervisor and the agent's Mihomo supervisor restart failed
 children with exponential delays from one to thirty seconds. Six consecutive
 short-lived failures open a circuit instead of creating a restart storm. An
 agent circuit runs the verified stop path, which removes its TUN state and
-restores any owned system DNS. A process that remains healthy for sixty seconds
-resets the failure sequence.
+restores any owned system DNS. A Mihomo circuit does not end supervision: it
+retries half-open after one minute (`mihomo_circuit_open retry_ms=`,
+`mihomo_circuit_half_open`), doubling per attempt that fails again up to five
+minutes. A process that remains healthy for sixty seconds resets the failure
+sequence.
 
 Tray-state health is passive: it consumes only the agent observer's fresh
 snapshot, or the exact safely-stopped result already proved by the restore

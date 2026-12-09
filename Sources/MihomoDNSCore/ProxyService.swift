@@ -163,8 +163,11 @@ public final class ProxyService {
                 runtimeRecoveryHandler: { [mihomoSupervisor] in
                     mihomoSupervisor?.requestRecovery()
                 },
+                // A protective stop, not stop(): the supervisor restarts the
+                // child under its backoff while DNS stays on the physical
+                // resolvers. Only agent shutdown and profile reload stop it.
                 unsafeRuntimeHandler: { [mihomoSupervisor] in
-                    mihomoSupervisor?.stop()
+                    mihomoSupervisor?.protectiveStop()
                 },
                 preexistingFakeIPRouteInterface: preexistingFakeIPRouteInterface,
                 healthGeneration: healthGeneration,
