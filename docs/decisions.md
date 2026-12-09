@@ -661,3 +661,44 @@ sending never expires and only its tunnel can recover it. `.3` therefore bounds
 tunnel setup to 10 s (and then replaces the HTTP/3 connection, whose requests
 are not being served) and replaces a tunnel that has sent for 30 s without
 receiving anything.
+
+## 2026-12-09: A protective stop keeps the Mihomo core supervised
+
+On m4mini, parallel builds pushed the load average to 90–335. The consistency
+observer saw the Enhanced runtime flap, requested a recovery (SIGTERM), and the
+starved kernel did not exit within the eight-second grace window. The observer
+then restored system DNS and called the unsafe-runtime handler, which was
+`MihomoSupervisor.stop()`. That set the supervisor's stop flag, which only
+`start()` clears, so the SIGKILLed child exited with `restart=false`. Restoring
+DNS also meant the network was no longer owned, and the recovery policy only
+acts on an owned network, so nothing watched the runtime any more. The agent
+and daemon stayed up for 85 minutes with the core down until a manual
+`mihomoboxctl restart`. An open Mihomo circuit had the same end state: only
+`start()` cleared it.
+
+Decision: separate an explicit stop from a protective one.
+
+- `stop()` (agent shutdown, the first half of a profile reload) is the only
+  call that ends supervision. A lifecycle lock and a token on the pending
+  restart make it win over a restart already in flight.
+- The observer's give-up path calls `protectiveStop()`: SIGTERM, SIGKILL after
+  three seconds, and the exit counts as a failure under the normal backoff, so
+  a fresh child starts as after a crash.
+- An open Mihomo circuit retries half-open after one minute, doubling per
+  attempt that fails again up to five minutes, instead of staying open.
+- After a failed recovery the recovery policy stays responsible for the runtime
+  until it is ready again, even though system DNS is no longer owned, and
+  repeats the recovery at an interval that starts at sixty seconds and doubles
+  per failed recovery up to five minutes. This covers a replacement that runs
+  but never becomes ready.
+
+System DNS stays on the physical resolvers and TUN routes stay withdrawn until
+the observer sees the runtime ready and re-acquires DNS, as at startup.
+
+Rejected: dropping the protective kill, since a kernel that ignores SIGTERM can
+hold TUN routes; having the daemon restart the whole agent on a long-unready
+runtime, which also replaces the 1054 escape, the bridge listeners and the TUN
+descriptor duplicate that the agent keeps across child restarts; and escalating
+to SIGKILL inside `requestRecovery()`, which would add a second escalation
+point beside the observer's grace window. The daemon's agent circuit is
+unchanged: it still ends with the verified stop path.
