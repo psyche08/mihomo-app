@@ -57,6 +57,11 @@ final class ControlDispatcher: @unchecked Sendable {
         timer.setEventHandler { [weak self] in self?.reconcileSystemProxy() }
         systemProxyTimer = timer
         timer.resume()
+        agent.setRecoveryExclusion { [mutationLock] recovery in
+            mutationLock.lock()
+            defer { mutationLock.unlock() }
+            recovery()
+        }
     }
 
     deinit { systemProxyTimer?.cancel() }

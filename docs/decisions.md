@@ -700,5 +700,46 @@ hold TUN routes; having the daemon restart the whole agent on a long-unready
 runtime, which also replaces the 1054 escape, the bridge listeners and the TUN
 descriptor duplicate that the agent keeps across child restarts; and escalating
 to SIGKILL inside `requestRecovery()`, which would add a second escalation
-point beside the observer's grace window. The daemon's agent circuit is
-unchanged: it still ends with the verified stop path.
+point beside the observer's grace window. The daemon's agent circuit got the
+same treatment in a separate decision below.
+
+## 2026-12-09: The daemon's agent circuit retries half-open
+
+The daemon's agent supervisor had the same failure shape one level up. Six
+short-lived agent exits opened its circuit, which set `desiredRunning = false`
+and ran `stopAndRestoreVerified()`. That explicit stop also cleared the circuit
+and the backoff, so nothing tried again. The agent, and with it the whole
+runtime, stayed down until a user ran `mihomoboxctl start` or `restart`,
+however short-lived the cause, such as a load spike.
+
+Decision: an open agent circuit keeps supervision armed.
+
+- The restart bookkeeping (intent, backoff, circuit, the one pending restart)
+  moves into `SupervisedRestartState` in `MihomoDNSCore`. Only `stop()` ends
+  supervision; a token on the pending restart and an epoch on the open circuit
+  make work scheduled before a later `start()` or `stop()` do nothing.
+- On an open circuit the daemon first runs the verified restore without the
+  explicit stop: the child is ended, TUN state removed, owned system DNS
+  restored and checked. It then schedules a half-open launch after
+  `RestartBackoffPolicy.circuitRetryDelayMilliseconds`, the one-to-five-minute
+  delay the Mihomo circuit uses.
+- The restore and the half-open launch run under the daemon's mutation lock.
+  Before this, the circuit's restore ran beside control requests and could stop
+  an agent that a user had just started. Ordinary one-to-thirty-second backoff
+  restarts still run on the agent queue, as before, so a crash during start
+  validation can still recover within that validation.
+- An agent whose owned TUN cleanup failed is still never relaunched; its routes
+  may still point at the dead child.
+
+`isRunning` keeps meaning a live child. Profile activation and component
+updates therefore treat an agent awaiting its half-open attempt as stopped: they
+stop it explicitly, which cancels the attempt. A component update then leaves
+it stopped, so a still-broken runtime cannot fail the update's validation and
+roll back good components.
+
+Rejected: reporting a pending attempt as running, which would let start
+validation and component updates act on a runtime that is not there; letting
+the daemon exit so launchd restarts it, which repeats boot validation and
+component rollback on every attempt; and gating ordinary backoff restarts on
+the mutation lock, which would turn a quick crash during start validation into
+a failed start.
