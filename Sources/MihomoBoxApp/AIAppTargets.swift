@@ -56,11 +56,13 @@ struct AppProxyApplicationPolicy: Equatable, Sendable {
 /// Mach-O UUIDs of its path; a tool without a path resolves through LaunchServices by bundle
 /// identifier, which finds no CLI and few nested helpers. So executables of listed identifiers
 /// are located in the applications and granted folders by reading their embedded identifier and
-/// Team ID (cached by file metadata), and each identifier found gets one tool naming one of
-/// them: NetworkExtension validates against one UUID set per identifier, so when several
+/// Team ID (cached by file metadata), and each identifier found gets one tool and one rule
+/// naming one of them: NetworkExtension keeps one UUID set per identifier, so when several
 /// executables share it (Chromium helpers, versions) the others go through TUN and Mihomo's
-/// process routes. An identifier with no such executable keeps one path-less tool. The
-/// provider then routes each flow by the identifier and Team ID of its running code.
+/// process routes. The rule is needed because a helper's flow can carry the helper's own
+/// identifier instead of its responsible application's, and the provider aborts a flow whose
+/// identifier has no rule. An identifier with no such executable keeps one path-less tool.
+/// The provider then routes each flow by the identifier and Team ID of its running code.
 struct AIAppTargets {
     /// Top-level code with a rule of its own.
     struct Application: Equatable, Sendable {
@@ -184,12 +186,10 @@ struct AIAppTargets {
             if paths.count == 1 { rulePaths[id] = paths.first } else if toolPaths[id] != nil { rulePaths[id] = Self.preferredCopy(members) }
         }
         // Several executables can share one identifier: Chromium helpers (GPU, renderer,
-        // plug-in), copies and versions. The provider validates a flow's code against the one
-        // UUID set cached for its identifier, so path tools for several of them leave all but
-        // the last-looked-up file failing validation ("Failed validation, aborting"), in an
-        // order that changes across restarts. Each identifier therefore names exactly one file,
-        // the same one in its rule and its tool. Its other files are not diverted; they reach
-        // Mihomo through TUN and the process routes below.
+        // plug-in), copies and versions. NetworkExtension keeps one UUID set per identifier,
+        // the last one looked up, in an order that changes across restarts. Each identifier
+        // therefore names exactly one file, the same one in its rule and its tool. Its other
+        // files are not diverted; they reach Mihomo through TUN and the process routes below.
         var toolPath: [String: String] = [:]
         for (id, paths) in toolPaths { toolPath[id] = rulePaths[id] ?? Self.preferredExecutable(paths) }
         let tools = teamsByIdentifier.keys.sorted().map { id -> NEAppRule in
@@ -197,10 +197,21 @@ struct AIAppTargets {
             tool.matchPath = toolPath[id] ?? rulePaths[id]
             return tool
         }
-        rules = tools.isEmpty ? [] : grouped.keys.sorted().map { id in
-            let members = grouped[id] ?? []
-            let rule = NEAppRule(signingIdentifier: id, designatedRequirement: Self.requirement(members.map(\.requirement)))
-            rule.matchPath = rulePaths[id]
+        // A flow is not always attributed to its responsible process. After a restart, every
+        // TCP flow of ChatGPT's and Claude's helpers carried the helper's own identifier, and
+        // the provider aborts a flow whose identifier has no rule of its own ("Failed
+        // validation, aborting") before checking its signature. So each located identifier
+        // also gets a rule, naming the same file as its tool.
+        let ruleIdentifiers = Set(grouped.keys).union(toolPath.keys)
+        rules = tools.isEmpty ? [] : ruleIdentifiers.sorted().map { id in
+            let rule: NEAppRule
+            if let members = grouped[id] {
+                rule = NEAppRule(signingIdentifier: id, designatedRequirement: Self.requirement(members.map(\.requirement)))
+                rule.matchPath = rulePaths[id]
+            } else {
+                rule = NEAppRule(signingIdentifier: id, designatedRequirement: AppProxyCode.requirement(identifier: id, teams: teamsByIdentifier[id] ?? []))
+                rule.matchPath = toolPath[id]
+            }
             rule.matchTools = tools
             return rule
         }

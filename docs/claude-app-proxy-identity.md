@@ -46,7 +46,7 @@ package-scope candidate, not NE framework acceptance or Claude API recovery.
 | Durable consent | Host confirmation sheet listing Team IDs, identifiers and code folders; per-user `MihomoCodeAccess.xpc` stores the approved folders | Consent for one application's folders, including ones that do not exist yet |
 | Ephemeral delegation | Broker mints one read-only implicit bookmark per existing approved folder; policy v5 carries them; host transports opaque data | A candidate process-local capability, not proof the provider can consume it |
 | Provider preparation | `AppProxyFolderAccess` resolves each grant at its exact path, starts its scope and opens the folder read-only, without following links | Code in granted folders is readable inside the provider sandbox before rules are published |
-| OS rules | A tool entry with `matchPath` per found executable of a listed (identifier, Team ID) pair, otherwise one path-less entry per identifier (`identifier` + Team requirement); one rule per top-level application or launch host carrying all tool entries; save/reload/readback + rules digest | Persisted rules match the approved policy |
+| OS rules | A tool entry with `matchPath` per found executable of a listed (identifier, Team ID) pair, otherwise one path-less entry per identifier (`identifier` + Team requirement); one rule per top-level application, launch host or identifier with a found executable, carrying all tool entries; save/reload/readback + rules digest | Persisted rules match the approved policy |
 | NE framework | Apple's process/flow code validation, outside our callback | A correlated `handleNewFlow` receipt proves that flow reached the provider; host verification alone does not |
 | Provider runtime | Audit token owner UID; `SecCodeCopyGuestWithAttributes` reports the flow's signing identifier; that identifier's route lists the code's Team ID; `SecCodeCheckValidity` with the route's Team requirement | The running source is valid code of a listed publisher under a listed identifier |
 | DNS | Bounded `AppProxyDNSRequest` to the root daemon's `dns.resolve` XPC operation (extension-only), which queries shared Mihomo DNS `127.0.0.1:1153`; fails closed | `dnsAnswered` means a response was obtained for this flow, not necessarily a successful DNS answer code or API request |
@@ -739,7 +739,9 @@ identifier and each lookup by path replaces that cache, so an identifier is matc
 path everywhere or nowhere: copies of an identifier that also has path tools get one rule
 naming the highest bundle version's path (other copies are then not responsible
 processes of their own), and a listed identifier found only as a top-level executable
-gets a tool with that path.
+gets a tool with that path. Every identifier with a path tool also has a rule naming
+the same file, because a helper's flow can carry the helper's own identifier (see
+*Helper attribution*).
 Each installed top-level application and each launch host (SSH, terminals, editors)
 gets one rule carrying all tool entries, so a CLI keeps its own route whichever
 selected application or launcher starts it. Copies of one identifier without path tools
@@ -791,19 +793,24 @@ UUID(s)" lines for 6 × 55 lookups), so the running 2.1.317 matched no rule. Its
 known from a tool entry, so NECP evaluated the CLIs as started by an unmatched
 application instead of as themselves. The rule now names the newest copy's path.
 
+**Helper attribution (2026-12-15).** After a restart on m4pro, macOS attributed every
+TCP flow of Claude Desktop's and ChatGPT's helpers to the helper's own identifier
+instead of the responsible application's, while UDP flows of the same processes kept
+the application's. The provider aborts a flow whose identifier has no rule
+(`Failed validation, aborting` right after `Verifying app with signing identifier`,
+without a signature check), so Claude Desktop showed `ERR_CONNECTION_REFUSED`. Each
+identifier with a located executable now has a rule of its own, naming the same file
+as its tool.
+
 **Several executables per identifier (2026-12-15).** Claude Desktop's helpers
 (`Claude Helper` and its GPU, Plugin and Renderer variants) share
 `com.anthropic.claudefordesktop.helper`, and ChatGPT's `Codex (Aperitif)`,
 `Codex (Aperitif GPU)`, `Codex (GPU)` and `Codex (Service)` share
-`com.openai.codex.helper`. With a path tool for each, the provider validated every
-diverted flow against the single UUID set cached for the identifier: after a restart
-on m4pro, 939 flows ended in `Failed validation, aborting` right after the signature
-and requirement check passed, and Claude Desktop showed `ERR_CONNECTION_REFUSED`.
-Accepted and rejected flows carried the same cdhash (`Claude Helper`), so the outcome
-depended on which helper's file nehelper had cached last. Each identifier now names
-one file, the same in its rule and its tool: not a GPU, renderer, plug-in or alert
-variant; then the base helper with the most variants beside it; then the highest
-bundle version; then the last path compared numerically. The other files are not
-diverted and reach Mihomo through TUN, routed by the application's bundle and folder
-prefixes, or by their own path when no prefix covers them. Without TUN they connect
-directly.
+`com.openai.codex.helper`. NetworkExtension keeps one UUID set per identifier,
+replaced by each lookup by path, so with a path tool for each the identifier matched
+whichever file came last. Each identifier now names one file, the same in its rule
+and its tool: not a GPU, renderer, plug-in or alert variant; then the base helper
+with the most variants beside it; then the highest bundle version; then the last
+path compared numerically. The other files are not diverted and reach Mihomo through
+TUN, routed by the application's bundle and folder prefixes, or by their own path
+when no prefix covers them. Without TUN they connect directly.

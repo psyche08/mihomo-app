@@ -283,8 +283,7 @@ final class AppProxyCoordinatorTests: XCTestCase {
     }
     func testHelpersSharingAnIdentifierNameOnlyTheNetworkHelper() throws {
         // Claude Desktop's four helpers and ChatGPT's Codex helpers share one signing identifier
-        // each. A path tool per helper left the provider validating against whichever UUID
-        // NetworkExtension cached last, so most of the network helper's flows were aborted.
+        // each. NetworkExtension keeps one UUID set per identifier, so only one file is named.
         let root = try fixtureRoot("helpers")
         let app = try bundle(root.appendingPathComponent("Claude.app"), identifier: "dev.example.claude", executable: "Claude")
         var helpers: [String: String] = [:]
@@ -302,6 +301,11 @@ final class AppProxyCoordinatorTests: XCTestCase {
         let helperTools = targets.tools.filter { $0.matchSigningIdentifier == "dev.example.claude.helper" }
         XCTAssertEqual(helperTools.map(\.matchPath), [helpers["Claude Helper"]])
         XCTAssertTrue(targets.rules.allSatisfy { $0.matchTools?.filter { $0.matchSigningIdentifier == "dev.example.claude.helper" }.count == 1 })
+        // A helper's TCP flows can carry its own identifier; the provider aborts one without a rule.
+        XCTAssertEqual(targets.rules.map(\.matchSigningIdentifier), ["dev.example.claude.helper"])
+        XCTAssertEqual(targets.rules.first?.matchPath, helpers["Claude Helper"], "the rule names the tool's file")
+        XCTAssertEqual(targets.rules.first?.matchDesignatedRequirement,
+                       AppProxyCode.requirement(identifier: "dev.example.claude.helper", teams: ["AAAAAAAAA1"]))
         XCTAssertEqual(targets.processRoutes.prefixes["a"], [root.path], "the other helpers reach the same route through the folder")
     }
     func testPreferredExecutableSkipsHelperVariantsAndComparesVersionsByValue() {
@@ -346,6 +350,10 @@ final class AppProxyCoordinatorTests: XCTestCase {
                       "an identifier is matched by path everywhere or nowhere")
         XCTAssertFalse(targets.tools.contains { $0.matchPath == nil && pathTools.contains($0.matchSigningIdentifier) })
         XCTAssertEqual(targets.tools.count, Set(targets.tools.map(\.matchSigningIdentifier)).count, "one tool per identifier")
+        let rulePaths = Dictionary(uniqueKeysWithValues: targets.rules.map { ($0.matchSigningIdentifier, $0.matchPath) })
+        for tool in targets.tools where tool.matchPath != nil {
+            XCTAssertEqual(rulePaths[tool.matchSigningIdentifier], tool.matchPath, "\(tool.matchSigningIdentifier) has a rule naming its tool's file")
+        }
         let names = Dictionary(uniqueKeysWithValues: targets.tools.map { ($0.matchSigningIdentifier, $0.matchPath.map { URL(fileURLWithPath: $0).lastPathComponent }) })
         XCTAssertEqual(names["com.openai.codex.helper"], "Codex (Aperitif)", "the helper that hosts ChatGPT's network service")
         if fm.fileExists(atPath: "/Applications/Claude.app/Contents/Info.plist") {
