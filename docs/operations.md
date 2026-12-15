@@ -125,6 +125,22 @@ mihomoboxctl app-proxy targets chatgpt
 
 `matchedByPath` lists them for every configured folder; the installed rules keep only
 those in folders the user approved, because the provider cannot validate code elsewhere.
+NetworkExtension matches one executable per signing identifier, so
+`sharedIdentifier` lists the others that carry an identifier already matched (Chromium
+GPU, renderer and plug-in helpers, older versions). They are not diverted: with TUN
+on, Mihomo routes them to the application's route by their path.
+
+Claude Desktop can launch its signed CLI from either
+`~/Library/Application Support/Claude/claude-code` or the sibling `claude-code-fixed`.
+On upgrade the previous built-in Anthropic scope gains the second folder.
+An active row lists existing folders still awaiting read access. Choose **Retry Authorization**
+on that row and review the folders. Previously approved folders continue to work during review.
+
+When a listed application moves again, discovery checks registered and running app bundles.
+A matching signing identifier and Team ID outside the configured folders produces a suggestion
+for the specific bundle. Open its routing policy to review the path. Turn App Proxy off to add the
+suggestion to the draft, apply the change, then authorize the application.
+`mihomoboxctl app-proxy targets claude` also shows the suggested paths.
 
 ## Verify App Proxy without system proxy or TUN
 
@@ -186,11 +202,20 @@ core routing decisions.
 **Local networks and VPNs → Edit Bypass…** controls destination CIDRs that use
 macOS routing before an application's node. Defaults include RFC1918, IPv4
 link-local, IPv6 ULA and link-local. Other VPN ranges (including CGNAT or public
-addresses) require explicit entries. An empty list disables these exemptions;
-loopback callbacks still remain local. DNS port 53 always uses Mihomo's shared
+addresses) require explicit entries. Outgoing connections to loopback stay local
+even with an empty list. DNS port 53 always uses Mihomo's shared
 DNS service. Names are not independently resolved by the bypass matcher: it
 matches the actual numeric flow endpoint. Fake-IP endpoints remain with Mihomo;
 private names requiring real addresses must use the profile's DNS/Fake-IP filter.
+
+For a browser login callback, the browser opens the connection and the selected
+application owns the listening socket. On M4Mini, a Codex listener remained in
+`LISTEN` while a separate client's connection stayed in `SYN_SENT`. Pausing
+only the OpenAI selection let the same listener accept the connection immediately.
+Re-enabling it reproduced the timeout. A successful outbound loopback probe from
+the selected app therefore covers only one direction. Check the port in the current
+redirect, the listener's owner with `lsof -nP -iTCP:PORT -sTCP:LISTEN`, and a TCP
+handshake from a separate client. A port number is sufficient for diagnosis.
 
 Turn App Proxy off before editing, save the draft, apply changes, then enable it.
 After upgrading from an older provider configuration, an orange notice asks for
@@ -480,7 +505,13 @@ also applies a one-time current-user login-item default, without requiring TUN
 or a healthy network, so the hidden tray App returns after login.
 Only an installed copy under `/Applications` or `~/Applications` applies this
 default. That login item is not privileged and never owns a Mihomo process.
-Turning it off later in macOS System Settings is respected.
+Turning it off later in macOS System Settings is respected: that disables the
+entry in place. Once the default has been applied, each launch restores
+`~/Library/LaunchAgents/dev.linsheng.mihomo-app.plist` if it was deleted or
+names a program that no longer exists, and logs
+`event=login_autostart_default result=repaired_missing_entry` (or
+`repaired_stale_entry`). An entry with other keys or naming another existing
+program is left alone and logged as `result=failed`.
 
 It copies the signed CLI out of the verified snapshot into root-owned
 Application Support, then makes `/usr/local/bin/mihomoboxctl` a user-executed

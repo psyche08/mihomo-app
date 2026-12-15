@@ -67,12 +67,18 @@ import MihomoControl
                 let policies = AppProxyCoordinator.policies([try entry()])
                 let found = await Task.detached(priority: .utility) { AIAppTargets(applications: policies) }.value
                 // Top-level code with rules of its own, and the executables matched by path.
+                let pathTools = Set(found.tools.compactMap(\.matchPath))
                 write(["application": try entry().id,
                        "executables": found.applications.filter { $0.category != nil }.map {
                            ["path": $0.path, "signingIdentifier": $0.identifier,
                             "teamIdentifier": $0.team.map { $0 as Any } ?? NSNull()] as [String: Any]
                        },
-                       "matchedByPath": found.located.map { ["path": $0.path, "signingIdentifier": $0.identifier] },
+                       "matchedByPath": found.located.filter { pathTools.contains($0.path) }
+                           .map { ["path": $0.path, "signingIdentifier": $0.identifier] },
+                       // Executables sharing an identifier with the matched one: routed through TUN.
+                       "sharedIdentifier": found.located.filter { !pathTools.contains($0.path) }
+                           .map { ["path": $0.path, "signingIdentifier": $0.identifier] },
+                       "suggestedCodeFolders": found.suggestedCodeFolders[try entry().id] ?? [],
                        "issues": found.issues])
                 return 0
             case "enable":
@@ -108,7 +114,7 @@ import MihomoControl
             } as Any? ?? NSNull(),
             "applications": status.applications.mapValues {
                 ["requested": $0.requested, "active": $0.active, "issue": $0.issue.map { $0 as Any } ?? NSNull(),
-                 "servicePaused": $0.servicePaused] as [String: Any]
+                 "servicePaused": $0.servicePaused, "pendingCodeFolders": $0.pendingCodeFolders] as [String: Any]
             },
         ]
     }

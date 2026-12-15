@@ -4,15 +4,18 @@ import XCTest
 @testable import MihomoBoxApp
 
 final class LoginAutostartControllerTests: XCTestCase {
-  func testLoginDefaultDoesNotRequireTunnelAndRespectsRemoval() async throws {
+  func testLoginDefaultDoesNotRequireTunnelAndRestoresDeletedEntry() async throws {
     let fixture = try Fixture(name: "startup")
     defer { fixture.remove() }
     let controller = LoginAutostartController(home: fixture.home, executable: fixture.installedExecutable)
     let applied = try await controller.applyDefault()
     XCTAssertEqual(applied, .applied)
     try FileManager.default.removeItem(at: fixture.agent)
-    let removed = try await controller.applyDefault()
-    XCTAssertEqual(removed, .userDisabled)
+    let restored = try await controller.applyDefault()
+    XCTAssertEqual(restored, .repairedMissingEntry)
+    XCTAssertEqual(try fixture.agentExecutable(), fixture.installedExecutable.path)
+    let again = try await controller.applyDefault()
+    XCTAssertEqual(again, .alreadyApplied)
   }
   func testDefaultWaitsForHealthyTunnelAndInstalledApp() async throws {
     let fixture = try Fixture(name: "health")
@@ -49,15 +52,83 @@ final class LoginAutostartControllerTests: XCTestCase {
     )
   }
 
-  func testRemovedLoginItemIsAUserOverride() async throws {
+  func testDeletedLoginItemIsRestoredWithPrivateState() async throws {
     let fixture = try Fixture(name: "removed")
     defer { fixture.remove() }
     let controller = LoginAutostartController(
       home: fixture.home, executable: fixture.installedExecutable)
     _ = try await controller.applyIfHealthy(enhancedTUN: true, networkHealthy: true)
     try FileManager.default.removeItem(at: fixture.agent)
-    try await assertOutcome(.userDisabled, controller: controller)
+    try await assertOutcome(.repairedMissingEntry, controller: controller)
+    XCTAssertEqual(try fixture.agentExecutable(), fixture.installedExecutable.path)
+    XCTAssertEqual(try fixture.agentBundleIdentifiers(), ["dev.linsheng.mihomo-app"])
+    XCTAssertEqual(try fixture.permissions(fixture.agent), 0o644)
+    XCTAssertEqual(try fixture.permissions(fixture.state), 0o600)
+  }
+
+  func testDeletedLoginItemIsRestoredForTheRunningCopy() async throws {
+    let fixture = try Fixture(name: "removed-moved")
+    defer { fixture.remove() }
+    let moved = try fixture.makeExecutable(bundleRelativePath: "Applications/Network/MihomoBox.app")
+    _ = try await LoginAutostartController(home: fixture.home, executable: fixture.installedExecutable)
+      .applyIfHealthy(enhancedTUN: true, networkHealthy: true)
+    try FileManager.default.removeItem(at: fixture.agent)
+    try await assertOutcome(
+      .repairedMissingEntry,
+      controller: LoginAutostartController(home: fixture.home, executable: moved)
+    )
+    XCTAssertEqual(try fixture.agentExecutable(), moved.path)
+    XCTAssertEqual(try fixture.stateExecutable(), moved.path)
+  }
+
+  func testEntryNamingAMissingProgramIsRepaired() async throws {
+    let fixture = try Fixture(name: "stale")
+    defer { fixture.remove() }
+    let controller = LoginAutostartController(
+      home: fixture.home, executable: fixture.installedExecutable)
+    _ = try await controller.applyIfHealthy(enhancedTUN: true, networkHealthy: true)
+    try fixture.writeAgent(executable: fixture.root.appendingPathComponent("gone/mihomo-app").path)
+    try await assertOutcome(.repairedStaleEntry, controller: controller)
+    XCTAssertEqual(try fixture.agentExecutable(), fixture.installedExecutable.path)
+  }
+
+  func testEntryNamingAnotherExistingProgramIsNotOverwritten() async throws {
+    let fixture = try Fixture(name: "other-copy")
+    defer { fixture.remove() }
+    let other = try fixture.makeExecutable(bundleRelativePath: "Applications/Other/MihomoBox.app")
+    let controller = LoginAutostartController(
+      home: fixture.home, executable: fixture.installedExecutable)
+    _ = try await controller.applyIfHealthy(enhancedTUN: true, networkHealthy: true)
+    try fixture.writeAgent(executable: other.path)
+    do {
+      _ = try await controller.applyIfHealthy(enhancedTUN: true, networkHealthy: true)
+      XCTFail("an entry naming another existing program must not be overwritten")
+    } catch LoginAutostartError.modifiedEntry {}
+    XCTAssertEqual(try fixture.agentExecutable(), other.path)
+  }
+
+  func testRestoreFailureLeavesNoPartialEntry() async throws {
+    enum InjectedFailure: Error { case stateWrite }
+
+    let fixture = try Fixture(name: "restore-rollback")
+    defer { fixture.remove() }
+    _ = try await LoginAutostartController(home: fixture.home, executable: fixture.installedExecutable)
+      .applyIfHealthy(enhancedTUN: true, networkHealthy: true)
+    try FileManager.default.removeItem(at: fixture.agent)
+    let originalState = try Data(contentsOf: fixture.state)
+    let controller = LoginAutostartController(
+      home: fixture.home,
+      executable: fixture.installedExecutable,
+      beforeWrite: { target in
+        if case .state = target { throw InjectedFailure.stateWrite }
+      }
+    )
+    do {
+      _ = try await controller.applyIfHealthy(enhancedTUN: true, networkHealthy: true)
+      XCTFail("state write failure must abort the restore")
+    } catch InjectedFailure.stateWrite {}
     XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.agent.path))
+    XCTAssertEqual(try Data(contentsOf: fixture.state), originalState)
   }
 
   func testPreexistingModifiedEntryIsNotOverwritten() async throws {

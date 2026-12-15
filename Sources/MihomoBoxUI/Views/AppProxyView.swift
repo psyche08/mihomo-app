@@ -89,7 +89,7 @@ struct AppProxyView: View {
                         .font(.callout).foregroundStyle(.orange)
                 }
                 Text(model.draft.bypass.cidrs.isEmpty
-                     ? "Only loopback callbacks bypass the selected app node."
+                     ? "Outgoing connections to loopback stay local."
                      : "\(model.draft.bypass.cidrs.count) IP ranges use macOS routing before the app node, including existing private VPN routes.")
                     .font(.callout).foregroundStyle(.secondary)
             }
@@ -220,6 +220,14 @@ struct AppProxyView: View {
                 }
                 .buttonStyle(.plain).foregroundStyle(Color.accentColor)
                 .accessibilityLabel("Inspect signed executables for \(app.title)")
+                if let state = model.extensionStatus.applications[app.id] {
+                    ForEach(state.pendingCodeFolders, id: \.self) { folder in
+                        Text("Read access required for \(folder)").font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                    }
+                }
+                ForEach(model.suggestedCodeFolders[app.id] ?? [], id: \.self) { folder in
+                    Text("Discovered code outside this policy at \(folder)").font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                }
                 Button(policySummary(app)) { editingExecutables = app }
                     .font(.caption).buttonStyle(.plain).foregroundStyle(Color.accentColor)
                     .disabled(busy || model.routing == nil)
@@ -228,10 +236,10 @@ struct AppProxyView: View {
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 5) {
                 let state = model.extensionStatus.applications[app.id] ?? .init()
-                Text(state.summary).font(.caption).foregroundStyle(state.active ? Color.green : Color.secondary)
+                Text(state.summary).font(.caption).foregroundStyle(!state.pendingCodeFolders.isEmpty ? Color.orange : state.active ? Color.green : Color.secondary)
                     .accessibilityLabel("\(app.title): \(state.summary)")
                 HStack {
-                    if !state.active {
+                    if !state.active || !state.pendingCodeFolders.isEmpty {
                         Button(state.requested ? "Retry Authorization" : "Authorize & Enable") { confirming = app }
                     }
                     if state.requested || state.active {
@@ -356,9 +364,9 @@ struct AppProxyView: View {
                 if model.scanning { ProgressView().controlSize(.small) }
             }
             if let error = model.discoveryError { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-            policyScopeSummary(app)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
+                    policyScopeSummary(app)
                     if executables.isEmpty {
                         Text(model.scanning ? "Looking up applications…" : "No installed application found. Its CLIs started from a terminal are still routed, and the app is routed once installed.")
                             .foregroundStyle(.secondary).padding(.vertical)
@@ -376,7 +384,7 @@ struct AppProxyView: View {
                     Task { await dashboard.setAppProxyApplicationEnabled(app.id, enabled: true) }
                 }
                 .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                .disabled(busy || model.scanning)
+                .disabled(busy || model.scanning || model.dirty || model.hasConflict || model.routing?.settings.applications.first(where: { $0.id == app.id }) != app)
             }
         }
         .padding(20).frame(width: 680, height: 600)
@@ -392,7 +400,8 @@ struct AppProxyView: View {
                 Text("Signing identifiers: " + app.signingIdentifiers.joined(separator: ", ")).lineLimit(3).truncationMode(.tail)
             }
             if !app.directories.isEmpty {
-                Text("Code folders (read-only): " + app.directories.joined(separator: ", ")).lineLimit(3).truncationMode(.middle)
+                Text("Read-only code folders").bold()
+                ForEach(app.directories, id: \.self) { folder in Text(verbatim: folder) }
             }
             Text("Approving also admits later versions and code these publishers add under these identifiers.")
                 .foregroundStyle(.orange)
@@ -469,7 +478,7 @@ struct AppProxyView: View {
                     groupedExecutables(app)
                 }
             }
-            Text("Helpers and CLIs these applications start are not listed: they match by signing identifier and Team ID. Updates are picked up automatically.")
+            Text("Helpers and CLIs these applications start are not listed: they match by signing identifier and Team ID. Updates within approved code folders are picked up automatically.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .padding(20).frame(width: 680, height: 520)
@@ -490,7 +499,7 @@ private struct AppProxyBypassEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Local networks and VPNs").font(.title2.bold())
-            Text("Matching IP destinations use macOS routing before the selected node in every mode. DNS still uses Mihomo. Enter one IPv4 or IPv6 CIDR per line; leave empty to disable these bypasses. Loopback callbacks remain local.")
+            Text("Matching IP destinations use macOS routing before the selected node in every mode. DNS still uses Mihomo. Enter one IPv4 or IPv6 CIDR per line. Outgoing connections to loopback stay local even when the list is empty.")
                 .foregroundStyle(.secondary)
             TextEditor(text: $text).font(.system(.body, design: .monospaced)).frame(minHeight: 160)
                 .accessibilityLabel("Network bypass CIDRs")
@@ -564,6 +573,13 @@ private struct AppProxyExecutableEditor: View {
                     scopeSection("Code folders", hint: "Folders outside /Applications that hold this code, such as ~/.local/share/tool or a Homebrew Caskroom folder. They are granted read-only to the App Proxy extension so macOS can validate the code; never choose a folder with personal data.",
                                  text: $directories, label: "Code folders") { urls in
                         urls.map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
+                    }
+                    ForEach(model.suggestedCodeFolders[application.id] ?? [], id: \.self) { folder in
+                        if !directoryEntries.contains(folder) {
+                            Button("Add discovered code folder \(folder)") {
+                                directories = (directoryEntries + [folder]).joined(separator: "\n")
+                            }.disabled(locked || saving)
+                        }
                     }
                     Divider()
                     launchSection

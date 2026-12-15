@@ -15,17 +15,21 @@ public struct AppProxyExecutable: Equatable, Sendable, Identifiable {
     }
 }
 
+public typealias AppProxyExecutableInventory = (executables: [AppProxyExecutable], suggestedCodeFolders: [String: [String]])
+
 /// A saved routing entry is distinct from consent, requested enablement and
 /// actual OS interception. Never label a pending entry as connected.
 public struct AppProxyApplicationStatus: Equatable, Sendable {
     public var requested: Bool
     public var active: Bool
     public var issue: String?
+    public var pendingCodeFolders: [String] = []
     public var servicePaused: Bool
     public init(requested: Bool = false, active: Bool = false, issue: String? = nil, servicePaused: Bool = false) {
         self.requested = requested; self.active = active; self.issue = issue; self.servicePaused = servicePaused
     }
     public var summary: String {
+        if active && !pendingCodeFolders.isEmpty { return "Partially intercepted · Code access required" }
         if active { return "Intercepted · DNS and API not yet verified" }
         if !requested { return "Off · Not intercepted by App Proxy" }
         if servicePaused { return "Paused · Not intercepted by App Proxy" }
@@ -89,7 +93,7 @@ public struct AppProxyExtensionStatus: Equatable, Sendable {
 public protocol DashboardAppProxyService: AnyObject {
     var requestedState: Bool? { get }
     func status(settings: AppProxySettings) async throws -> AppProxyExtensionStatus
-    func discoverExecutables(applications: [AppProxyEntry]) async throws -> [AppProxyExecutable]
+    func discoverExecutables(applications: [AppProxyEntry]) async throws -> AppProxyExecutableInventory
     func setEnabled(_ enabled: Bool, settings: AppProxySettings) async throws
     func setApplicationEnabled(_ id: String, enabled: Bool, settings: AppProxySettings) async throws
     func chooseApplication(port: UInt16) async throws -> AppProxyEntry?
@@ -143,6 +147,7 @@ public final class AppProxyStore: ObservableObject {
     @Published public private(set) var mutating = false
     @Published public private(set) var hasConflict = false
     @Published public private(set) var discoveryError: String?
+    @Published public private(set) var suggestedCodeFolders: [String: [String]] = [:]
     private var discoveredApplications: [AppProxyEntry]?
     private var discoveryGeneration = 0
     private var discoveredAt = Date.distantPast
@@ -264,7 +269,9 @@ public final class AppProxyStore: ObservableObject {
         extensionStatus = status
     }
 
-    private func updateExecutables(_ executables: [AppProxyExecutable], applications: [AppProxyEntry]) {
+    private func updateExecutables(_ inventory: AppProxyExecutableInventory, applications: [AppProxyEntry]) {
+        let executables = inventory.executables
+        suggestedCodeFolders = inventory.suggestedCodeFolders
         extensionStatus.executables = executables
         extensionStatus.targetCounts = Dictionary(grouping: executables, by: \.applicationID).mapValues(\.count)
         discoveredApplications = applications

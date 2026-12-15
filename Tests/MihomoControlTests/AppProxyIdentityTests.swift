@@ -5,6 +5,28 @@ import Security
 @testable import MihomoControl
 
 final class AppProxyIdentityTests: XCTestCase {
+    func testClaudeFolderMigrationPreservesCustomPolicyAndExplicitRemoval() throws {
+        let folder = AppProxyEntry.claudeFixedCodeFolder
+        var old = AppProxySettings(routes: ["claude": "Work"], applications: AppProxyEntry.defaults.filter { $0.id == "claude" })
+        XCTAssertTrue(old.applications[0].directories.contains(folder))
+        old.applications[0].directories.removeAll { $0 == folder }
+        func decodeLegacy(_ settings: AppProxySettings) throws -> AppProxySettings {
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
+            json.removeValue(forKey: "codeFolderDefaultsVersion")
+            return try JSONDecoder().decode(AppProxySettings.self, from: JSONSerialization.data(withJSONObject: json))
+        }
+        let migrated = try decodeLegacy(old)
+        XCTAssertEqual(migrated.applications[0].directories, old.applications[0].directories + [folder])
+        XCTAssertEqual(migrated.runtimeRouting, old.runtimeRouting)
+        XCTAssertEqual(try JSONDecoder().decode(AppProxySettings.self, from: JSONEncoder().encode(old)), old)
+        var custom = old
+        custom.applications[0].directories.append("~/custom")
+        XCTAssertEqual(try decodeLegacy(custom), custom)
+        var conflict = old
+        conflict.applications.append(.init(id: "another", title: "Another", port: 17975, directories: [folder]))
+        XCTAssertEqual(try decodeLegacy(conflict), conflict)
+    }
+
     func testLegacyTeamMigrationPreservesRoutesAndRejectsCustomization() throws {
         var old = AppProxySettings(routes: ["chatgpt":"A", "codex_cli":"A", "claude":"B", "claude_cli":"B"], applications: AppProxyEntry.legacyDefaults)
         let migrated = try XCTUnwrap(old.teamPresetMigration)

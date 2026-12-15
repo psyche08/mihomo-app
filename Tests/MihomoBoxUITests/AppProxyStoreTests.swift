@@ -27,6 +27,7 @@ private final class RoutingGateway: AppProxyRoutingGateway, @unchecked Sendable 
 }
 @MainActor private final class ExtensionService: DashboardAppProxyService {
     var enabled = false
+    var suggestedFolders: [String: [String]] = [:]
     var scans = 0
     var failScan = false
     var scanStarted: (() -> Void)?
@@ -36,18 +37,19 @@ private final class RoutingGateway: AppProxyRoutingGateway, @unchecked Sendable 
     var enableContinuation: CheckedContinuation<Void, Error>?
     var suspendEnable = false
     func status(settings: AppProxySettings) async throws -> AppProxyExtensionStatus { .init(available: true, enabled: enabled, connected: enabled, applications: applicationStates) }
-    func discoverExecutables(applications: [AppProxyEntry]) async throws -> [AppProxyExecutable] {
+    func discoverExecutables(applications: [AppProxyEntry]) async throws -> AppProxyExecutableInventory {
         scans += 1
         if failScan { throw AppProxySettingsError.invalidExecutables }
         if suspendScan {
-            return try await withCheckedThrowingContinuation { continuation in
+            let executables = try await withCheckedThrowingContinuation { continuation in
                 scanContinuation = continuation; scanStarted?()
             }
+            return (executables, suggestedFolders)
         }
-        return applications.map {
+        return (applications.map {
             .init(applicationID: $0.id, path: "/test/" + $0.id, signingIdentifier: $0.id,
                   teamIdentifier: nil, requirement: "test")
-        }
+        }, suggestedFolders)
     }
     var applicationCalls: [(String, Bool)] = []
     var applicationStates: [String: AppProxyApplicationStatus] = [:]
@@ -400,6 +402,20 @@ extension AppProxyStoreTests {
         model.discardChanges(); gateway.state.revision = "external"
         do { try await model.setApplicationEnabled("claude", enabled: true); XCTFail("stale") } catch {}
         XCTAssertTrue(service.applicationCalls.isEmpty)
+    }
+    @MainActor func testNewCodeFolderIsVisibleAfterTheInventoryRefresh() async throws {
+        let service = ExtensionService()
+        let model = AppProxyStore(gateway: RoutingGateway())
+        model.configure(service)
+        service.suggestedFolders = ["claude": ["~/tools/claude.app"]]
+        await model.refresh()
+        XCTAssertEqual(model.suggestedCodeFolders, service.suggestedFolders)
+        service.suggestedFolders = [:]
+        await model.refreshExecutables(force: true)
+        XCTAssertTrue(model.suggestedCodeFolders.isEmpty)
+        var partial = AppProxyApplicationStatus(requested: true, active: true)
+        partial.pendingCodeFolders = ["~/tools"]
+        XCTAssertTrue(partial.summary.contains("Code access required"))
     }
     func testPendingAndPausedEntriesNeverClaimInterception() {
         XCTAssertTrue(AppProxyApplicationStatus(requested: true, issue: "needsAuthorization").summary.contains("Not intercepted"))

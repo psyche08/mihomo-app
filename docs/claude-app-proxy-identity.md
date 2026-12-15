@@ -729,9 +729,10 @@ running code's identifier is listed, that identifier's route lists the code's Te
 and `SecCodeCheckValidity` passes with the route's Team requirement. It never reads
 files on renewal.
 
-**OS rules.** Each found executable of a listed (identifier, Team ID) pair becomes a
-tool entry with its `matchPath` and an `identifier` + Team requirement; an identifier
-with no found executable keeps one path-less entry. NetworkExtension matches a tool by
+**OS rules.** A listed (identifier, Team ID) pair with found executables becomes one
+tool entry naming one of them in `matchPath`, with an `identifier` + Team requirement
+(see *Several executables per identifier*); an identifier with no found executable
+keeps one path-less entry. NetworkExtension matches a tool by
 the Mach-O UUIDs of its `matchPath`, and resolves a path-less entry only through
 LaunchServices by bundle identifier (see *Path entries*). It caches UUIDs per
 identifier and each lookup by path replaces that cache, so an identifier is matched by
@@ -789,3 +790,20 @@ cache after nehelper had cached each of six claude-code paths in turn (330 "Cach
 UUID(s)" lines for 6 × 55 lookups), so the running 2.1.317 matched no rule. Its UUID was
 known from a tool entry, so NECP evaluated the CLIs as started by an unmatched
 application instead of as themselves. The rule now names the newest copy's path.
+
+**Several executables per identifier (2026-12-15).** Claude Desktop's helpers
+(`Claude Helper` and its GPU, Plugin and Renderer variants) share
+`com.anthropic.claudefordesktop.helper`, and ChatGPT's `Codex (Aperitif)`,
+`Codex (Aperitif GPU)`, `Codex (GPU)` and `Codex (Service)` share
+`com.openai.codex.helper`. With a path tool for each, the provider validated every
+diverted flow against the single UUID set cached for the identifier: after a restart
+on m4pro, 939 flows ended in `Failed validation, aborting` right after the signature
+and requirement check passed, and Claude Desktop showed `ERR_CONNECTION_REFUSED`.
+Accepted and rejected flows carried the same cdhash (`Claude Helper`), so the outcome
+depended on which helper's file nehelper had cached last. Each identifier now names
+one file, the same in its rule and its tool: not a GPU, renderer, plug-in or alert
+variant; then the base helper with the most variants beside it; then the highest
+bundle version; then the last path compared numerically. The other files are not
+diverted and reach Mihomo through TUN, routed by the application's bundle and folder
+prefixes, or by their own path when no prefix covers them. Without TUN they connect
+directly.

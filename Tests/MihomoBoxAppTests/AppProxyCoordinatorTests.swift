@@ -97,6 +97,23 @@ final class AppProxyCoordinatorTests: XCTestCase {
         XCTAssertNil(AIAppTargets(applications: [shared], lookup: { _ in [] }, register: { _ in }, hostExecutables: [])
             .processRoutes.prefixes["c"])
     }
+    func testRelocatedBundleCanBeReviewedWithoutAddingItToTheRules() throws {
+        let root = try fixtureRoot("relocated")
+        let identifier = "com.anthropic.claude-code", team = "Q6L2SF6YDW"
+        let app = try bundle(root.appendingPathComponent("new-location/a/claude.app"), identifier: identifier, executable: "claude")
+        let scope = policy("claude", teams: [team], identifiers: [identifier])
+        let matching = AIAppTargets.Identity(identifier: identifier, team: team)
+        XCTAssertEqual(AIAppTargets.suggestedFolder(for: app.path, policy: scope, home: root.path, identify: { _ in matching }),
+                       "~/new-location/a/claude.app")
+        XCTAssertNil(AIAppTargets.suggestedFolder(for: app.path, policy: scope, home: root.path,
+                                                  identify: { _ in .init(identifier: identifier, team: "OTHERTEAM1") }))
+        let found = AIAppTargets(applications: [scope], lookup: { $0 == identifier ? [app] : [] }, register: { _ in }, hostExecutables: [],
+                                 identify: { _ in matching })
+        XCTAssertTrue(found.applications.isEmpty && found.located.isEmpty && found.rules.isEmpty)
+        XCTAssertTrue(AIAppTargets.providerCanRead(app.path, folders: [app.path]))
+        XCTAssertEqual(AIAppTargets.bundles(in: app.path, identifiers: [identifier]), [app.path])
+    }
+
     func testBundlesAreFoundByIdentifierWithoutLinksOrNestedHelpers() throws {
         let root = try fixtureRoot("bundles")
         let top = try bundle(root.appendingPathComponent("Vendor.app"), identifier: "dev.example.vendor", executable: "Vendor")
@@ -241,10 +258,64 @@ final class AppProxyCoordinatorTests: XCTestCase {
                                                                                                  root.appendingPathComponent("two").path])
         let targets = AIAppTargets(applications: [a], lookup: { _ in [] }, register: { _ in },
                                    hostExecutables: [first.path, second.path, third.path, fourth.path], identify: identify)
-        XCTAssertEqual(targets.tools.map(\.matchPath), [first.path, second.path])
+        XCTAssertEqual(targets.tools.map(\.matchPath), [second.path], "one file per identifier, the rule's")
         XCTAssertEqual(targets.rules.map(\.matchSigningIdentifier), ["dev.linsheng.copy", "dev.linsheng.host"])
         XCTAssertNil(targets.rules[0].matchPath, "copies without path tools still match through LaunchServices")
         XCTAssertEqual(targets.rules[1].matchPath, second.path, "the last path when no bundle version decides")
+        XCTAssertEqual(targets.processRoutes.prefixes["a"], [root.appendingPathComponent("one").path, root.appendingPathComponent("two").path],
+                       "the copy NetworkExtension cannot match reaches the same route through its folder")
+        XCTAssertNil(targets.processRoutes.paths["a"])
+    }
+    func testUnmatchedCopyOutsideEveryPrefixIsRoutedByPath() throws {
+        // A folder named bin is never a prefix, so the copy without a tool needs a path route.
+        let root = try fixtureRoot("bin-copies")
+        let older = root.appendingPathComponent("bin/2.1.9/cli"), newer = root.appendingPathComponent("bin/2.1.10/cli")
+        try signedTool(older, identifier: "cli")
+        try signedTool(newer, identifier: "cli", source: "/usr/bin/false")
+        let identify: (String) -> AIAppTargets.Identity? = { path in
+            AIAppTargets.identity(path).map { .init(identifier: $0.identifier, team: "AAAAAAAAA1") }
+        }
+        let a = policy("a", teams: ["AAAAAAAAA1"], identifiers: ["cli"], folders: [root.appendingPathComponent("bin").path])
+        let targets = AIAppTargets(applications: [a], lookup: { _ in [] }, register: { _ in }, hostExecutables: [], identify: identify)
+        XCTAssertEqual(targets.tools.map(\.matchPath), [newer.path], "the newest version, compared by value")
+        XCTAssertNil(targets.processRoutes.prefixes["a"])
+        XCTAssertEqual(targets.processRoutes.paths["a"], [older.path])
+    }
+    func testHelpersSharingAnIdentifierNameOnlyTheNetworkHelper() throws {
+        // Claude Desktop's four helpers and ChatGPT's Codex helpers share one signing identifier
+        // each. A path tool per helper left the provider validating against whichever UUID
+        // NetworkExtension cached last, so most of the network helper's flows were aborted.
+        let root = try fixtureRoot("helpers")
+        let app = try bundle(root.appendingPathComponent("Claude.app"), identifier: "dev.example.claude", executable: "Claude")
+        var helpers: [String: String] = [:]
+        for name in ["Claude Helper", "Claude Helper (GPU)", "Claude Helper (Plugin)", "Claude Helper (Renderer)"] {
+            let helper = try bundle(app.appendingPathComponent("Contents/Frameworks/\(name).app"),
+                                    identifier: "dev.example.claude.helper", executable: name)
+            helpers[name] = helper.appendingPathComponent("Contents/MacOS/\(name)").path
+        }
+        let identify: (String) -> AIAppTargets.Identity? = { path in
+            AIAppTargets.identity(path).map { .init(identifier: $0.identifier, team: "AAAAAAAAA1") }
+        }
+        let a = policy("a", teams: ["AAAAAAAAA1"], identifiers: ["dev.example.claude.helper"], folders: [root.path])
+        let targets = AIAppTargets(applications: [a], lookup: { _ in [] }, register: { _ in }, hostExecutables: [], identify: identify)
+        XCTAssertEqual(targets.located.count, 4, "every helper is still located")
+        let helperTools = targets.tools.filter { $0.matchSigningIdentifier == "dev.example.claude.helper" }
+        XCTAssertEqual(helperTools.map(\.matchPath), [helpers["Claude Helper"]])
+        XCTAssertTrue(targets.rules.allSatisfy { $0.matchTools?.filter { $0.matchSigningIdentifier == "dev.example.claude.helper" }.count == 1 })
+        XCTAssertEqual(targets.processRoutes.prefixes["a"], [root.path], "the other helpers reach the same route through the folder")
+    }
+    func testPreferredExecutableSkipsHelperVariantsAndComparesVersionsByValue() {
+        XCTAssertEqual(AIAppTargets.helperVariantBase("Claude Helper (GPU)"), "Claude Helper")
+        XCTAssertEqual(AIAppTargets.helperVariantBase("Codex (Aperitif Renderer)"), "Codex (Aperitif)")
+        XCTAssertEqual(AIAppTargets.helperVariantBase("Codex (GPU)"), "Codex")
+        XCTAssertNil(AIAppTargets.helperVariantBase("Codex (Service)"))
+        XCTAssertNil(AIAppTargets.helperVariantBase("Claude Helper"))
+        let helpers = "/A/Codex Framework.framework/Versions/1/Helpers"
+        func helper(_ name: String) -> String { "\(helpers)/\(name).app/Contents/MacOS/\(name)" }
+        XCTAssertEqual(AIAppTargets.preferredExecutable(["Codex (Aperitif GPU)", "Codex (Aperitif)", "Codex (GPU)", "Codex (Service)"].map(helper)),
+                       helper("Codex (Aperitif)"), "the base helper with variants beside it hosts the network service")
+        XCTAssertEqual(AIAppTargets.preferredExecutable(["/v/2.1.99/claude", "/v/2.1.100/claude", "/v/2.1.9/claude"]), "/v/2.1.100/claude")
+        XCTAssertNil(AIAppTargets.preferredExecutable([]))
     }
     func testPreferredCopyIsTheHighestBundleVersion() throws {
         let root = try fixtureRoot("versions")
@@ -274,6 +345,12 @@ final class AppProxyCoordinatorTests: XCTestCase {
         XCTAssertTrue(targets.rules.allSatisfy { $0.matchPath != nil || !pathTools.contains($0.matchSigningIdentifier) },
                       "an identifier is matched by path everywhere or nowhere")
         XCTAssertFalse(targets.tools.contains { $0.matchPath == nil && pathTools.contains($0.matchSigningIdentifier) })
+        XCTAssertEqual(targets.tools.count, Set(targets.tools.map(\.matchSigningIdentifier)).count, "one tool per identifier")
+        let names = Dictionary(uniqueKeysWithValues: targets.tools.map { ($0.matchSigningIdentifier, $0.matchPath.map { URL(fileURLWithPath: $0).lastPathComponent }) })
+        XCTAssertEqual(names["com.openai.codex.helper"], "Codex (Aperitif)", "the helper that hosts ChatGPT's network service")
+        if fm.fileExists(atPath: "/Applications/Claude.app/Contents/Info.plist") {
+            XCTAssertEqual(names["com.anthropic.claudefordesktop.helper"], "Claude Helper")
+        }
         let bytes = AppProxyCoordinator.configurationSize([:], rules: targets.rules)
         print("installed defaults: rules=\(targets.rules.count) tools=\(targets.tools.count) located=\(targets.located.count) bytes=\(bytes)")
         XCTAssertLessThan(bytes, AppProxyCoordinator.configurationBudget / 2)

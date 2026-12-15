@@ -5,7 +5,8 @@ enum LoginAutostartOutcome: String, Sendable {
   case applied
   case alreadyApplied = "already_applied"
   case repairedMovedApp = "repaired_moved_app"
-  case userDisabled = "user_disabled"
+  case repairedMissingEntry = "repaired_missing_entry"
+  case repairedStaleEntry = "repaired_stale_entry"
   case userConfigured = "user_configured"
   case notInstalled = "not_installed"
   case notHealthy = "not_healthy"
@@ -31,7 +32,10 @@ enum LoginAutostartWriteTarget: Sendable {
 }
 
 /// Applies the installed-App login-start default once, in the current-user
-/// boundary. A later user removal is remembered and never undone.
+/// boundary, and keeps it working: the state record means login start is on, so
+/// each launch restores a missing entry or one whose program no longer exists.
+/// Turning it off belongs to System Settings, which disables the entry in place
+/// and is respected; an entry the user customized is never overwritten.
 actor LoginAutostartController {
   private static let label = "dev.linsheng.mihomo-app"
   private static let stateVersion = 1
@@ -64,8 +68,7 @@ actor LoginAutostartController {
     return try reconcile(executable: executable)
   }
 
-  /// Login starts the App, not a privileged tunnel. Respect a previously
-  /// removed/disabled login entry even when the default changes.
+  /// Login starts the App, not a privileged tunnel. Runs at every launch.
   func applyDefault() throws -> LoginAutostartOutcome {
     guard let executable = installedExecutable() else { return .notInstalled }
     return try reconcile(executable: executable)
@@ -106,7 +109,10 @@ actor LoginAutostartController {
       guard state.version == Self.stateVersion else { throw LoginAutostartError.invalidState }
       switch status {
       case .missing:
-        return .userDisabled
+        // Deleted outside System Settings (which disables in place): login start
+        // is still on, so the entry is restored.
+        try replaceAgentAndState(executable.path)
+        return .repairedMissingEntry
       case .valid(let current) where current == executable.path:
         if state.executable != executable.path {
           try writeState(executable.path)
@@ -116,6 +122,9 @@ actor LoginAutostartController {
       case .valid(let current) where current == state.executable:
         try replaceAgentAndState(executable.path)
         return .repairedMovedApp
+      case .valid(let current) where !programExists(current):
+        try replaceAgentAndState(executable.path)
+        return .repairedStaleEntry
       case .valid, .invalid:
         throw LoginAutostartError.modifiedEntry
       }
@@ -131,6 +140,13 @@ actor LoginAutostartController {
     case .valid, .invalid:
       return .userConfigured
     }
+  }
+
+  /// Only a program that is gone counts as stale; anything else the entry names
+  /// is left to the user.
+  private func programExists(_ path: String) -> Bool {
+    var metadata = stat()
+    return stat(path, &metadata) == 0 || (errno != ENOENT && errno != ENOTDIR)
   }
 
   private func replaceAgentAndState(_ executable: String) throws {

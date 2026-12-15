@@ -81,7 +81,10 @@ First launch alone does not add a login item or prompt for administrator
 access. After the native App observes Enhanced TUN and the managed network both
 healthy, it applies a one-time current-user login-start default. This also
 migrates an already-healthy installation. A later user override is retained;
-the App does not repeatedly re-register the item. The unprivileged login item
+the App does not repeatedly re-register the item. Since 2026-12-15 a deleted
+entry is restored at launch (see
+[Login start is restored when its entry is deleted](#2026-12-15-login-start-is-restored-when-its-entry-is-deleted)).
+The unprivileged login item
 only restores the hidden tray App, while the root LaunchDaemon independently
 restores the persisted standby or Global DNS + TUN state at system startup.
 
@@ -661,3 +664,41 @@ sending never expires and only its tunnel can recover it. `.3` therefore bounds
 tunnel setup to 10 s (and then replaces the HTTP/3 connection, whose requests
 are not being served) and replaces a tunnel that has sent for 30 s without
 receiving anything.
+
+## 2026-12-15: Login start is restored when its entry is deleted
+
+On m4pro the tray App did not return after a restart: its LaunchAgent plist was
+gone while the one-time default record remained, and the App read a missing entry
+as the user turning login start off. System Settings never deletes a legacy
+LaunchAgent; it disables the entry in place. The record now means login start is
+on: each launch rewrites a missing entry, or one whose program no longer exists,
+for the running copy (`result=repaired_missing_entry` or `repaired_stale_entry`).
+Turning login start off stays with System Settings and is respected, because the
+file remains. An entry the user customized (other keys, or another existing
+program) is still never overwritten.
+
+## 2026-12-15: One App Proxy path tool per signing identifier
+
+After a restart on m4pro, Claude Desktop could not load: 939 diverted flows from
+`com.anthropic.claudefordesktop.helper` and `com.openai.codex.helper` ended in
+NetworkExtension's `Failed validation, aborting`, after `Signature is valid and
+has the correct designated requirement`, and Chromium reported
+`ERR_CONNECTION_REFUSED`. The hour before the restart had none. Claude's four
+helpers (plain, GPU, Plugin, Renderer) share one signing identifier and bundle
+identifier, as do four of ChatGPT's Codex helpers, and each had a path tool.
+nehelper logged `Caching 1 UUID(s) for com.anthropic.claudefordesktop.helper` 412
+times while the system started, so the identifier's cache held one helper's UUID
+at a time and the network helper (`Claude Helper`, the same cdhash for accepted
+and rejected flows) passed only while its file was the last one looked up.
+
+Each identifier now gets exactly one path tool, and it names the same file as the
+identifier's rule. With several candidates, the choice skips Chromium GPU,
+renderer, plug-in and alert variants, then prefers the base helper with the most
+variants beside it (`Claude Helper`, `Codex (Aperitif)`), then the highest bundle
+version, then the last path compared numerically. The other files are no longer
+diverted: they reach Mihomo through TUN, where the application's process routes
+(bundle and folder prefixes, plus a path route for a copy outside every prefix)
+send them to the same route. Rejected: path-less tools for shared identifiers
+(m4pro's nehelper could not reach `com.apple.neagent.lsproxy`, so LaunchServices
+resolution found nothing) and dropping shared identifiers from the tools (the
+network helper would lose App Proxy entirely).

@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import selectors
+import socket
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,34 @@ def node(code):
                     'stderr_codes': sorted(set(re.findall(r'\bE[A-Z_]{2,25}\b', r.stderr)))}
     except subprocess.TimeoutExpired:
         return {'ok': False, 'timeout': True}
+
+def inbound_loopback(node_path):
+    # The browser owns the client socket in OAuth. A selected helper connecting
+    # to itself exercises a different policy on macOS.
+    server = """
+const net = require('node:net');
+const listener = net.createServer(socket => socket.end('ready\\n'));
+listener.listen(0, '127.0.0.1', () => console.log(listener.address().port));
+"""
+    with subprocess.Popen([node_path, '-e', server], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True,
+                          env={k:v for k,v in os.environ.items() if k != 'NODE_OPTIONS'}) as listener:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(listener.stdout, selectors.EVENT_READ)
+                if not ready.select(5):
+                    return {'ok': False, 'stage': 'listen'}
+                line = listener.stdout.readline().strip()
+                if not line.isdecimal() or not 0 < int(line) <= 65535:
+                    return {'ok': False, 'stage': 'listen'}
+                port = int(line)
+            with socket.create_connection(('127.0.0.1', port), timeout=3) as client:
+                with client.makefile('rb') as response:
+                    return {'ok': response.readline(7) == b'ready\n'}
+        except OSError as error:
+            return {'ok': False, 'error': type(error).__name__}
+        finally:
+            listener.kill()
 
 # Keep the selected helper alive and retain one resolved address only in memory.
 # This separates connection rejection/recovery from resolver failure caching.
@@ -165,6 +194,7 @@ try:
         assert 'status=3;' in state(), 'not_connected'
         print('ai_app_proxy_connected',flush=True)
         report['tests']['selected_loopback'] = node(LOOPBACK)
+        report['tests']['incoming_loopback'] = inbound_loopback(NODE)
         report['tests']['selected_https'] = node(HTTPS)
         env = {k:v for k,v in os.environ.items() if k.lower() not in ['http_proxy','https_proxy','all_proxy','no_proxy','node_options']}
         env['NODE_USE_ENV_PROXY'] = '0'
@@ -214,7 +244,8 @@ finally:
         if report['restored']: watchdog.terminate();watchdog.wait(timeout=5)
     finally:
         logger.terminate(); logger.wait(timeout=5)
-        report['tcp_verified'] = (report['tests'].get('selected_https',{}).get('ok') is True
+        report['tcp_verified'] = (report['tests'].get('incoming_loopback',{}).get('ok') is True
+            and report['tests'].get('selected_https',{}).get('ok') is True
             and report['tests'].get('selected_reject',{}).get('ok') is False
             and report['tests'].get('selected_recovered',{}).get('ok') is True
             and report.get('connected_during_reject') is True and report.get('connected_after_recovery') is True

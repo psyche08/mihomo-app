@@ -1,3 +1,4 @@
+import AppKit
 import CoreServices
 import CryptoKit
 import Foundation
@@ -28,13 +29,14 @@ struct AppProxyApplicationPolicy: Equatable, Sendable {
         }
         guard !teams.isEmpty, !identifiers.isEmpty else { throw AppProxyIdentityFailure.undiscoveredTarget }
         let folders = entry.directories.map { AppProxyEntry.expandFolder($0, home: home) }
-        let existing = folders.filter { folder in
-            var isDirectory: ObjCBool = false
-            return FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory) && isDirectory.boolValue
-                && URL(fileURLWithPath: folder).resolvingSymlinksInPath().path == folder
-        }
+        let existing = folders.filter(isExistingCodeFolder)
         return Self(category: entry.id, teams: teams, identifiers: identifiers, folders: folders,
                     existingFolders: existing, path: entry.path)
+    }
+    static func isExistingCodeFolder(_ folder: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory) && isDirectory.boolValue
+            && URL(fileURLWithPath: folder).resolvingSymlinksInPath().path == folder
     }
     /// Only the folders the provider holds grants for: code elsewhere would be dropped, not routed.
     func granted(_ folders: [String]) -> Self {
@@ -52,11 +54,13 @@ struct AppProxyApplicationPolicy: Equatable, Sendable {
 /// (no validation) gives its designated requirement. Everything they start is matched by one
 /// shared list of tools with Team ID requirements. NetworkExtension matches a tool by the
 /// Mach-O UUIDs of its path; a tool without a path resolves through LaunchServices by bundle
-/// identifier, which finds no CLI and few nested helpers. So each executable of a listed
-/// identifier found in the applications and granted folders gets a tool with its path, located
-/// by reading its embedded identifier and Team ID (cached by file metadata); an identifier
-/// with no such executable keeps one path-less tool. The provider then routes each flow by the
-/// identifier and Team ID of its running code.
+/// identifier, which finds no CLI and few nested helpers. So executables of listed identifiers
+/// are located in the applications and granted folders by reading their embedded identifier and
+/// Team ID (cached by file metadata), and each identifier found gets one tool naming one of
+/// them: NetworkExtension validates against one UUID set per identifier, so when several
+/// executables share it (Chromium helpers, versions) the others go through TUN and Mihomo's
+/// process routes. An identifier with no such executable keeps one path-less tool. The
+/// provider then routes each flow by the identifier and Team ID of its running code.
 struct AIAppTargets {
     /// Top-level code with a rule of its own.
     struct Application: Equatable, Sendable {
@@ -86,8 +90,10 @@ struct AIAppTargets {
     let codeStamp: String
     /// "category:reason" -> count, for status. Never paths.
     let issues: [String: Int]
+    /// Signed bundles discovered outside the configured scope. Display only, never installed as rules.
+    let suggestedCodeFolders: [String: [String]]
 
-    /// At most this many path tools; NetworkExtension's configuration grows with rules × tools.
+    /// At most this many located executables; at most one per identifier becomes a path tool.
     static let maximumLocated = 256
 
     init(applications policies: [AppProxyApplicationPolicy],
@@ -96,6 +102,8 @@ struct AIAppTargets {
          hostExecutables: [String] = AIAppTargets.launchHostExecutables,
          identify: (String) -> Identity? = AIAppTargets.cachedIdentity) {
         var applications: [Application] = [], issues: [String: Int] = [:]
+        var suggestions: [String: Set<String>] = [:]
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
         for policy in policies {
             var bundles = Set<String>(), standalone = Set<String>()
             let known = Set(policy.identifiers.flatMap(lookup).map { $0.standardizedFileURL.path })
@@ -114,7 +122,12 @@ struct AIAppTargets {
                 let isBundle = bundles.contains(location)
                 guard !isBundle || Self.isTopLevelBundle(location) else { continue }
                 guard Self.providerCanRead(location, folders: policy.existingFolders) else {
-                    issues[policy.category + ":unreadableCode", default: 0] += 1; continue
+                    issues[policy.category + ":unreadableCode", default: 0] += 1
+                    if isBundle, !Self.providerCanRead(location, folders: policy.folders),
+                       let folder = Self.suggestedFolder(for: location, policy: policy, home: home, identify: identify) {
+                        suggestions[policy.category, default: []].insert(folder)
+                    }
+                    continue
                 }
                 guard let executable = isBundle ? Self.mainExecutable(of: location) : location,
                       let code = Self.signature(executable), let team = code.team, policy.teams.contains(team),
@@ -170,16 +183,19 @@ struct AIAppTargets {
             let paths = Set(members.map(\.path))
             if paths.count == 1 { rulePaths[id] = paths.first } else if toolPaths[id] != nil { rulePaths[id] = Self.preferredCopy(members) }
         }
-        let tools = teamsByIdentifier.keys.sorted().flatMap { id -> [NEAppRule] in
-            let requirement = AppProxyCode.requirement(identifier: id, teams: teamsByIdentifier[id] ?? [])
-            guard let found = toolPaths[id] ?? rulePaths[id].map({ [$0] }) else {
-                return [NEAppRule(signingIdentifier: id, designatedRequirement: requirement)]
-            }
-            return found.map { path in
-                let tool = NEAppRule(signingIdentifier: id, designatedRequirement: requirement)
-                tool.matchPath = path
-                return tool
-            }
+        // Several executables can share one identifier: Chromium helpers (GPU, renderer,
+        // plug-in), copies and versions. The provider validates a flow's code against the one
+        // UUID set cached for its identifier, so path tools for several of them leave all but
+        // the last-looked-up file failing validation ("Failed validation, aborting"), in an
+        // order that changes across restarts. Each identifier therefore names exactly one file,
+        // the same one in its rule and its tool. Its other files are not diverted; they reach
+        // Mihomo through TUN and the process routes below.
+        var toolPath: [String: String] = [:]
+        for (id, paths) in toolPaths { toolPath[id] = rulePaths[id] ?? Self.preferredExecutable(paths) }
+        let tools = teamsByIdentifier.keys.sorted().map { id -> NEAppRule in
+            let tool = NEAppRule(signingIdentifier: id, designatedRequirement: AppProxyCode.requirement(identifier: id, teams: teamsByIdentifier[id] ?? []))
+            tool.matchPath = toolPath[id] ?? rulePaths[id]
+            return tool
         }
         rules = tools.isEmpty ? [] : grouped.keys.sorted().map { id in
             let members = grouped[id] ?? []
@@ -201,12 +217,20 @@ struct AIAppTargets {
                 .filter(AppProxyProcessRoutes.isRoutable)
             paths[policy.category] = found.filter { $0.bundle == nil }.map(\.path).filter(AppProxyProcessRoutes.isRoutable)
         }
+        // An identifier's other executables are not diverted: route each one no prefix covers by its path.
+        let matched = Set(toolPath.values)
+        for code in located where !matched.contains(code.path) && AppProxyProcessRoutes.isRoutable(code.path)
+            && !(prefixes[code.category] ?? []).contains(where: { code.path.hasPrefix($0 + "/") })
+            && !(paths[code.category] ?? []).contains(code.path) {
+            paths[code.category, default: []].append(code.path)
+        }
         processRoutes = AppProxyProcessRoutes(paths.filter { !$0.value.isEmpty }, prefixes: prefixes.filter { !$0.value.isEmpty })
         codeStamp = Self.stamp(paths: top.map(\.path) + located.map(\.path), folders: policies.flatMap(\.existingFolders))
         for policy in policies where !applications.contains(where: { $0.category == policy.category }) && policy.existingFolders.isEmpty {
             issues[policy.category + ":notInstalled", default: 0] += 1
         }
         self.issues = issues
+        suggestedCodeFolders = suggestions.mapValues { $0.sorted() }
     }
 
     enum Failure: LocalizedError {
@@ -221,13 +245,18 @@ struct AIAppTargets {
     // MARK: Locating code
 
     static func launchServicesURLs(_ identifier: String) -> [URL] {
-        (LSCopyApplicationURLsForBundleIdentifier(identifier as CFString, nil)?.takeRetainedValue() as? [URL]) ?? []
+        let registered = (LSCopyApplicationURLsForBundleIdentifier(identifier as CFString, nil)?.takeRetainedValue() as? [URL]) ?? []
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier).compactMap(\.bundleURL)
+        return Array(Set(registered + running)).sorted { $0.path < $1.path }
     }
     static func registerWithLaunchServices(_ url: URL) { _ = LSRegisterURL(url as CFURL, false) }
 
     /// `.app` bundles directly below `folder` or up to three levels down whose bundle identifier
     /// is listed. Reads directory entries and Info.plist files only, never code.
     static func bundles(in folder: String, identifiers: Set<String>, depth: Int = 3, limit: Int = 4000) -> [String] {
+        if folder.hasSuffix(".app") {
+            return bundleIdentifier(folder).map(identifiers.contains) == true ? [folder] : []
+        }
         var found: [String] = [], visited = 0
         func walk(_ directory: URL, _ level: Int) {
             guard level <= depth, let entries = try? FileManager.default.contentsOfDirectory(
@@ -259,7 +288,19 @@ struct AIAppTargets {
     /// NetworkExtension validates a diverted process inside the provider's sandbox; code it cannot
     /// read is dropped ("Failed to get a SecCodeRef") instead of routed.
     static func providerCanRead(_ path: String, folders: [String]) -> Bool {
-        providerReadableRoots.contains(where: path.hasPrefix) || folders.contains { path.hasPrefix($0 + "/") }
+        providerReadableRoots.contains(where: path.hasPrefix) || folders.contains { path == $0 || path.hasPrefix($0 + "/") }
+    }
+
+    /// Suggest the bundle itself, so an unfamiliar installation layout cannot expand the grant to user data.
+    static func suggestedFolder(for bundle: String, policy: AppProxyApplicationPolicy, home: String,
+                                identify: (String) -> Identity?) -> String? {
+        guard [home + "/", "/opt/homebrew/", "/usr/local/"].contains(where: bundle.hasPrefix),
+              URL(fileURLWithPath: bundle).resolvingSymlinksInPath().path == bundle,
+              let executable = mainExecutable(of: bundle),
+              URL(fileURLWithPath: executable).resolvingSymlinksInPath().path == executable,
+              let code = identify(executable), let team = code.team, policy.teams.contains(team),
+              policy.identifiers.contains(code.identifier), AppProxyEntry.isFolderSetting(bundle) else { return nil }
+        return bundle.hasPrefix(home + "/") ? "~" + bundle.dropFirst(home.count) : bundle
     }
 
     /// Mach-O executables to match by path. In an application: the files in its `MacOS` and
@@ -283,6 +324,47 @@ struct AIAppTargets {
         }
         return found.sorted()
     }
+    /// Chromium helper roles that do not open sockets: the network service runs in the family's base
+    /// helper. "Claude Helper (GPU)" is a variant of "Claude Helper", "Codex (Aperitif GPU)" of
+    /// "Codex (Aperitif)".
+    static let nonNetworkHelperRoles: Set<String> = ["GPU", "Renderer", "Plugin", "Alerts"]
+
+    /// The base name a Chromium helper variant belongs to, or nil when the name is no such variant.
+    static func helperVariantBase(_ name: String) -> String? {
+        guard name.hasSuffix(")"), let open = name.lastIndex(of: "(") else { return nil }
+        let words = name[name.index(after: open)..<name.index(before: name.endIndex)].split(separator: " ")
+        guard let role = words.last, nonNetworkHelperRoles.contains(String(role)) else { return nil }
+        let stem = name[..<open].trimmingCharacters(in: .whitespaces)
+        let family = words.dropLast().joined(separator: " ")
+        return family.isEmpty ? stem : "\(stem) (\(family))"
+    }
+
+    /// The one file an identifier shared by several executables is matched by: not a GPU,
+    /// renderer, plug-in or alert variant; then the base helper with the most variants among
+    /// them; then the highest bundle version (an updater installs beside the old copy); then
+    /// the last path, comparing numbers by value (2.1.100 after 2.1.99).
+    static func preferredExecutable(_ paths: [String]) -> String? {
+        let names = paths.map { URL(fileURLWithPath: $0).lastPathComponent }
+        let bases = names.compactMap(helperVariantBase)
+        func version(_ path: String) -> String {
+            guard let range = path.range(of: ".app/", options: .backwards) else { return "" }
+            let info = NSDictionary(contentsOfFile: String(path[..<range.lowerBound]) + ".app/Contents/Info.plist")
+            return (info?["CFBundleVersion"] as? String) ?? (info?["CFBundleShortVersionString"] as? String) ?? ""
+        }
+        let ranked = zip(paths, names).map { path, name in
+            (path: path, network: helperVariantBase(name) == nil, variants: bases.filter { $0 == name }.count, version: version(path))
+        }
+        return ranked.max { a, b in
+            if a.network != b.network { return !a.network }
+            if a.variants != b.variants { return a.variants < b.variants }
+            switch a.version.compare(b.version, options: .numeric) {
+            case .orderedAscending: return true
+            case .orderedDescending: return false
+            case .orderedSame: return a.path.compare(b.path, options: .numeric) == .orderedAscending
+            }
+        }?.path
+    }
+
     /// The copy a rule names when several share an identifier: the highest bundle version
     /// (an updater installs the new version beside the old one), then the last path.
     static func preferredCopy(_ members: [Application]) -> String? {

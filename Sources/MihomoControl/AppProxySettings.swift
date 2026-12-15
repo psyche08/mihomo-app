@@ -67,6 +67,8 @@ public struct AppProxyEntry: Codable, Equatable, Sendable, Identifiable {
             directories = (preset?.directories ?? []) + stored.filter { !(preset?.directories ?? []).contains($0) }
         }
     }
+    static let claudeFixedCodeFolder = "~/Library/Application Support/Claude/claude-code-fixed"
+
     public static var defaults: [Self] {
         [.init(id: "chatgpt", title: "OpenAI (ChatGPT / Codex)", port: 17971, teamIdentifiers: ["2DC432GLL2"],
                signingIdentifiers: ["com.openai.codex", "com.openai.chat", "com.openai.codex.helper",
@@ -79,7 +81,7 @@ public struct AppProxyEntry: Codable, Equatable, Sendable, Identifiable {
          .init(id: "claude", title: "Anthropic (Claude)", port: 17973, teamIdentifiers: ["Q6L2SF6YDW"],
                signingIdentifiers: ["com.anthropic.claudefordesktop", "com.anthropic.claudefordesktop.helper",
                                     "com.anthropic.claude-code", "ShipIt", "github-mcp-server"],
-               directories: ["~/Library/Application Support/Claude/claude-code", "~/.claude/remote/ccd-cli",
+               directories: ["~/Library/Application Support/Claude/claude-code", claudeFixedCodeFolder, "~/.claude/remote/ccd-cli",
                              "~/.local/share/claude/versions", "/opt/homebrew/Caskroom/claude-code",
                              "/usr/local/Caskroom/claude-code"]),
          .init(id: "jetbrains", title: "JetBrains (IntelliJ IDEA / Toolbox)", port: 17970,
@@ -151,12 +153,27 @@ public struct AppProxySettings: Codable, Equatable, Sendable {
         }
         return routing
     }
-    private enum CodingKeys: String, CodingKey { case routes, applications, bypass }
+    private var codeFolderDefaultsVersion = 1
+    private enum CodingKeys: String, CodingKey { case routes, applications, bypass, codeFolderDefaultsVersion }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         routes = try values.decode([String: String].self, forKey: .routes)
         applications = try values.decodeIfPresent([AppProxyEntry].self, forKey: .applications) ?? (routes.isEmpty ? AppProxyEntry.defaults : AppProxyEntry.legacyDefaults)
         bypass = try values.decodeIfPresent(AppProxyBypassPolicy.self, forKey: .bypass) ?? .init()
+        if let version = try values.decodeIfPresent(Int.self, forKey: .codeFolderDefaultsVersion) {
+            codeFolderDefaultsVersion = version
+        } else if let index = applications.firstIndex(where: { $0.id == "claude" }),
+                  let preset = AppProxyEntry.defaults.first(where: { $0.id == "claude" }) {
+            // Upgrade the previous built-in scope once. A saved removal or a custom scope stays intentional.
+            let folder = AppProxyEntry.claudeFixedCodeFolder
+            let entry = applications[index]
+            if entry.path == nil, entry.teamIdentifiers == preset.teamIdentifiers,
+               Set(entry.signingIdentifiers) == Set(preset.signingIdentifiers),
+               Set(entry.directories) == Set(preset.directories.filter { $0 != folder }),
+               !applications.contains(where: { $0.directories.contains(folder) }) {
+                applications[index].directories.append(folder)
+            }
+        }
     }
     public func validateRoutes(in snapshot: ControllerRouteSnapshot) throws {
         try validate()

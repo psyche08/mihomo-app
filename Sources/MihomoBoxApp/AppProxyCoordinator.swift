@@ -190,10 +190,17 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
             live: live)
         let ready = manager?.isEnabled == true && manager?.connection.status == .connected && liveIssue == nil
         let activeIDs = ready ? Set(policy?.routes.map(\.category) ?? []) : []
+        let granted = Set(policy?.folders ?? [])
         let states = Dictionary(uniqueKeysWithValues: settings.applications.map { app in
-            (app.id, AppProxyApplicationStatus(requested: requestedIDs.contains(app.id),
-                active: activeIDs.contains(app.id), issue: applicationIssues[app.id],
-                servicePaused: !requestedEnabled))
+            var state = AppProxyApplicationStatus(requested: requestedIDs.contains(app.id),
+                active: activeIDs.contains(app.id), issue: applicationIssues[app.id], servicePaused: !requestedEnabled)
+            if requestedEnabled, state.requested, current || state.issue == "needsAuthorization" {
+                state.pendingCodeFolders = app.directories.filter {
+                    let path = AppProxyEntry.expandFolder($0, home: Self.home)
+                    return !granted.contains(path) && AppProxyApplicationPolicy.isExistingCodeFolder(path)
+                }
+            }
+            return (app.id, state)
         })
         return .init(available: isAvailable, enabled: manager?.isEnabled == true,
                      connected: manager?.connection.status == .connected,
@@ -211,15 +218,16 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
 
     /// The top-level code each application's rules name: LaunchServices and the configured
     /// folders, read without validating code. Everything they start matches by identifier.
-    func discoverExecutables(applications: [AppProxyEntry]) async throws -> [AppProxyExecutable] {
+    func discoverExecutables(applications: [AppProxyEntry]) async throws -> AppProxyExecutableInventory {
         let found = await Task.detached(priority: .utility) { AIAppTargets(applications: Self.policies(applications)) }.value
         discoveryIssues = found.issues
-        return found.applications.compactMap { code in
+        let executables = found.applications.compactMap { code in
             code.category.map {
                 AppProxyExecutable(applicationID: $0, path: code.path, signingIdentifier: code.identifier,
                                    teamIdentifier: code.team, requirement: code.requirement)
             }
         }
+        return (executables, found.suggestedCodeFolders)
     }
 
     /// Which verified process owns each provider connection to a Mihomo listener.
