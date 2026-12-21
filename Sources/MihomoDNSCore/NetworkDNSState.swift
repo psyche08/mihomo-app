@@ -327,7 +327,7 @@ public final class NetworkDNSState: @unchecked Sendable {
 
         if previous != next {
             let interfaceDescription = next.interfaceName ?? "none"
-            ServiceLog.info(
+            ServiceLog.notice(
                 "event=network_dns_changed interface=\(interfaceDescription) " +
                 "upstream_count=\(next.servers.count) split_route_count=\(next.splitRoutes.count)"
             )

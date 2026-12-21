@@ -49,6 +49,23 @@ uint32_t mihomo_dns_route_event_mask_for_type(uint8_t message_type) {
     }
 }
 
+uint32_t mihomo_dns_route_event_mask_for_message(uint8_t message_type, int route_flags) {
+    uint32_t mask = mihomo_dns_route_event_mask_for_type(message_type);
+    if (mask != MIHOMO_DNS_ROUTE_EVENT_ROUTE) {
+        return mask;
+    }
+    // macOS clones a host route for every new destination reached through a
+    // gateway and expires it later, and keeps one link-layer entry per
+    // neighbour. Both follow ordinary traffic, not network changes: they drove
+    // up to seventy revalidations a minute on a busy weekday, each of which
+    // discarded the egress measurement. Default, interface and TUN routes
+    // carry neither flag.
+    if ((route_flags & (RTF_WASCLONED | RTF_LLINFO)) != 0) {
+        return 0;
+    }
+    return mask;
+}
+
 int mihomo_dns_route_monitor_open(void) {
     int descriptor = socket(PF_ROUTE, SOCK_RAW, AF_UNSPEC);
     if (descriptor < 0) {
@@ -103,7 +120,13 @@ int mihomo_dns_route_monitor_drain(int descriptor, uint32_t *out_mask) {
             message[2] != RTM_VERSION) {
             continue;
         }
-        *out_mask |= mihomo_dns_route_event_mask_for_type(message[3]);
+        int route_flags = 0;
+        if (message_length >= sizeof(struct rt_msghdr)) {
+            struct rt_msghdr header;
+            memcpy(&header, message, sizeof(header));
+            route_flags = header.rtm_flags;
+        }
+        *out_mask |= mihomo_dns_route_event_mask_for_message(message[3], route_flags);
     }
 }
 

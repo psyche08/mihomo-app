@@ -90,10 +90,10 @@ final class AgentSupervisor: @unchecked Sendable {
                 startedAt = nil
                 expectedHealthGeneration = nil
                 do { try ownedTUN?.deactivate() } catch { return false }
-                ServiceLog.info("event=agent_stop_completed running=false")
+                ServiceLog.notice("event=agent_stop_completed running=false")
                 return orphanStopped
             }
-            ServiceLog.info("event=agent_stop_started pid=\(process.processIdentifier)")
+            ServiceLog.notice("event=agent_stop_started pid=\(process.processIdentifier)")
             process.terminate()
             let terminateDeadline = Date().addingTimeInterval(Self.terminateGrace)
             while process.isRunning, Date() < terminateDeadline {
@@ -115,7 +115,7 @@ final class AgentSupervisor: @unchecked Sendable {
             expectedHealthGeneration = nil
             removeAgentPIDIfMatching(process.processIdentifier)
             do { try ownedTUN?.deactivate() } catch { return false }
-            ServiceLog.info("event=agent_stop_completed running=false")
+            ServiceLog.notice("event=agent_stop_completed running=false")
             return true
         }
     }
@@ -181,7 +181,7 @@ final class AgentSupervisor: @unchecked Sendable {
                     return false
                 }
                 queue.sync { verifiedStoppedHealth = observed }
-                ServiceLog.info(
+                ServiceLog.notice(
                     "event=network_restore_verification result=success attempts=\(attempts)"
                 )
                 return true
@@ -206,7 +206,7 @@ final class AgentSupervisor: @unchecked Sendable {
                 startedAt = nil
                 expectedHealthGeneration = nil
                 removeAgentPIDIfMatching(process.processIdentifier)
-                ServiceLog.info("event=agent_stop_completed running=false late=true")
+                ServiceLog.notice("event=agent_stop_completed running=false late=true")
                 return true
             }
             guard let value = try? String(contentsOfFile: agentPIDPath, encoding: .utf8),
@@ -220,7 +220,7 @@ final class AgentSupervisor: @unchecked Sendable {
     }
 
     func restart() throws {
-        ServiceLog.info("event=agent_restart_started")
+        ServiceLog.notice("event=agent_restart_started")
         guard stop() else {
             throw supervisorError("installed mihomo-agent did not stop")
         }
@@ -254,7 +254,7 @@ final class AgentSupervisor: @unchecked Sendable {
                 throw supervisorError("mihomo-agent did not accept the reload request")
             }
             expectedHealthGeneration = generation
-            ServiceLog.info(
+            ServiceLog.notice(
                 "event=agent_reload_requested pid=\(process.processIdentifier) generation=changed"
             )
         }
@@ -400,12 +400,12 @@ final class AgentSupervisor: @unchecked Sendable {
             expectedHealthGeneration = nil
             throw error
         }
-        ServiceLog.info("event=agent_process_started pid=\(child.processIdentifier)")
+        ServiceLog.notice("event=agent_process_started pid=\(child.processIdentifier)")
     }
 
     private func scheduleRestartLocked(delayMilliseconds: Int, failures: Int) {
         guard desiredRunning, !circuitOpen, process == nil else { return }
-        ServiceLog.info(
+        ServiceLog.warning(
             "event=agent_restart_scheduled delay_ms=\(delayMilliseconds) failures=\(failures)"
         )
         queue.asyncAfter(deadline: .now() + .milliseconds(delayMilliseconds)) { [weak self] in
@@ -434,7 +434,7 @@ final class AgentSupervisor: @unchecked Sendable {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let restored = self.stopAndRestoreVerified()
-            ServiceLog.info(
+            ServiceLog.warning(
                 "event=agent_circuit_restore result=" +
                 (restored ? "success" : "restore_unconfirmed")
             )

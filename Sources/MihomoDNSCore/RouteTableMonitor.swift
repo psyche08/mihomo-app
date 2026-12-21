@@ -97,7 +97,7 @@ final class RouteTableMonitor: @unchecked Sendable {
             guard let self, self.running, self.source == nil else { return }
             do {
                 try self.openSource()
-                ServiceLog.info("event=route_monitor_recovered")
+                ServiceLog.warning("event=route_monitor_recovered")
             } catch let RouteTableMonitorError.openFailed(code) {
                 ServiceLog.error("event=route_monitor_reopen_failed code=\(code)")
                 self.scheduleReopen()

@@ -245,7 +245,7 @@ final class ComponentUpdater: @unchecked Sendable {
             try writeInstalledVersion(pending.appVersion)
             try clearPending(pending)
             pendingBootValidationLock = nil
-            ServiceLog.info("event=component_update result=committed")
+            ServiceLog.notice("event=component_update result=committed")
         }
     }
 

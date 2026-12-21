@@ -65,6 +65,15 @@ actor TrayControlClient {
     return try Self.decodePoll(payload)
   }
 
+  /// The daemon's App Proxy routing, over the retained gateway connection.
+  ///
+  /// The tray used to build a new gateway, and so a new XPC connection, for
+  /// this read on every poll: about a hundred and fifty thousand connections
+  /// and as many audit lines in the daemon's log since the last release.
+  func appProxyRouting() async throws -> AppProxyRoutingState {
+    try await gateway.fetchAppProxyRouting()
+  }
+
   func setSystemProxyEnabled(_ enabled: Bool) throws -> TrayControlPoll {
     _ = try send(ControlRequest(operation: .setSystemProxy, arguments: ["enabled": enabled ? "true" : "false"]), retryReadOnce: false)
     let observed = try poll()

@@ -351,6 +351,10 @@ enum TrayUpdateAvailabilityPolicy {
   static func isEnabled(canCheckForUpdates: Bool) -> Bool {
     canCheckForUpdates
   }
+
+  static func title(disabledForDevelopment: Bool) -> String {
+    disabledForDevelopment ? "Updates Off in Development Build" : "Check for Updates…"
+  }
 }
 
 enum TrayPollingPolicy {
@@ -460,6 +464,8 @@ protocol TrayService: AnyObject {
   var onSnapshot: (@MainActor (TraySnapshot) -> Void)? { get set }
   var currentSnapshot: TraySnapshot { get }
   var canCheckForUpdates: Bool { get }
+  /// True for a development build, whose updates are switched off.
+  var updatesDisabledForDevelopment: Bool { get }
 
   func start()
   func stop()
@@ -481,6 +487,10 @@ protocol TrayService: AnyObject {
   func uninstallHelper() async throws
   func openDiagnosticLogs()
   func checkForUpdates()
+}
+
+extension TrayService {
+  var updatesDisabledForDevelopment: Bool { false }
 }
 
 /// Process-level jobs are intentionally separate from the tray and window.

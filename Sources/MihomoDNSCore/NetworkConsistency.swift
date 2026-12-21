@@ -390,13 +390,15 @@ public enum MihomoRuntimeInspector {
     }
 
     /// Probes whether traffic can actually leave and come back through the
-    /// selected outbound proxy.
+    /// outbound that carries it.
     ///
     /// Unlike every other health signal, this cannot be satisfied locally: the
-    /// controller dials the node and fetches a 204 endpoint, so a success proves
-    /// the data path works end to end. Returns `.unknown` when no real outbound
-    /// proxy is selected (DIRECT/REJECT, or the controller is unreachable),
-    /// because in that case a failure would say nothing about the data path.
+    /// controller dials the outbound and fetches a 204 endpoint, so a success
+    /// proves the data path works end to end. When that outbound is DIRECT the
+    /// probe measures the kernel's own direct path — the interface it binds and
+    /// the route outside the tunnel — which is what such traffic depends on.
+    /// Returns `.unknown` when traffic is rejected or the controller is
+    /// unreachable, because a failure then says nothing about the data path.
     static func probeEgress(configuration: ProxyConfiguration) -> EgressProbeOutcome {
         guard let node = selectedOutboundNode(configuration: configuration) else {
             return .unknown
@@ -427,15 +429,17 @@ public enum MihomoRuntimeInspector {
         return .reachable
     }
 
-    /// Resolves the proxy node that the user's traffic actually egresses through.
+    /// Resolves the outbound that the user's traffic actually egresses through.
     ///
     /// This must follow the same path the traffic does, which depends on the
     /// outbound mode: in `global` everything goes through the GLOBAL selector,
     /// but in `rule` — the shipped default — GLOBAL is never written by this app
-    /// and sits at its config default (DIRECT), so walking it would either probe
-    /// nothing or probe a node that carries no traffic. Returns nil when no real
-    /// outbound is involved (direct mode, or the selection resolves to a
-    /// built-in), because a failure then says nothing about the data path.
+    /// and sits at its config default (DIRECT), so walking it would probe an
+    /// outbound that carries no traffic. Profiles whose catch-all is
+    /// `MATCH,DIRECT` resolve to DIRECT; before, they left the probe dormant,
+    /// and so blind to a kernel still bound to an interface that had gone.
+    /// Returns nil when the selection resolves to a built-in that does not
+    /// carry traffic (REJECT and the like).
     private static func selectedOutboundNode(configuration: ProxyConfiguration) -> String? {
         guard let data = httpRequest(method: "GET", path: "/proxies", configuration: configuration),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -452,8 +456,9 @@ public enum MihomoRuntimeInspector {
     private static func outboundEntryPoint(configuration: ProxyConfiguration) -> String? {
         switch controllerConfiguration(configuration: configuration).mode.lowercased() {
         case "direct":
-            // Nothing is proxied; there is no egress node to judge.
-            return nil
+            // Nothing is proxied, but the kernel still carries the traffic
+            // through its direct outbound.
+            return "DIRECT"
         case "global":
             return "GLOBAL"
         case "":
@@ -509,6 +514,7 @@ public enum MihomoRuntimeInspector {
             }
             name = current
         }
+        if name.caseInsensitiveCompare("DIRECT") == .orderedSame { return "DIRECT" }
         return isBuiltinOutbound(name) ? nil : name
     }
 
@@ -986,7 +992,14 @@ public final class NetworkConsistencyController: @unchecked Sendable {
     private let proxyServerResolutionProbe = ProxyServerResolutionProbe()
     private let healthSnapshotPath: String?
     private let healthGeneration: RuntimeHealthGeneration
+    /// What the snapshot file holds now, so an unchanged reading is confirmed
+    /// rather than rewritten.
+    private var publishedHealth: (health: NetworkConsistencyHealth, generation: String)?
     private var runtimeReloadInProgress = false
+    /// Set while macOS has no primary network service, as during sleep and
+    /// dark wake. There is no service whose DNS could be taken over, so
+    /// acquisition waits for one instead of failing and rolling back.
+    private var awaitingPrimaryService = false
 
     public convenience init(
         configuration: ProxyConfiguration,
@@ -1083,6 +1096,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
             healthGeneration.replace(with: generation)
             if let healthSnapshotPath {
                 HealthSnapshotStore.remove(at: healthSnapshotPath)
+                publishedHealth = nil
             }
             previous = nil
             recoveryPolicy = RuntimeRecoveryPolicy()
@@ -1143,7 +1157,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
             self.forceEgressProbe = true
             self.resolverTopologyObservationPending = true
             self.egressPolicy.reset()
-            ServiceLog.info("event=system_wake action=revalidate")
+            ServiceLog.notice("event=system_wake action=revalidate")
             self.evaluate(chargeFailures: false)
         }
     }
@@ -1153,7 +1167,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
     /// live measurement on wake.
     public func handleSystemSleep() {
         egressProbe.invalidate()
-        ServiceLog.info("event=system_sleep action=invalidate_egress")
+        ServiceLog.notice("event=system_sleep action=invalidate_egress")
     }
 
     public func start() {
@@ -1181,6 +1195,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
             safetyState.setRuntimeReady(false)
             if let healthSnapshotPath {
                 HealthSnapshotStore.remove(at: healthSnapshotPath)
+                publishedHealth = nil
             }
             restoreSafeNetwork(source: "shutdown", scope: .shutdown)
         }
@@ -1244,7 +1259,13 @@ public final class NetworkConsistencyController: @unchecked Sendable {
                 nowNanoseconds: DispatchTime.now().uptimeNanoseconds
             )
             : .none
+        let acquisitionNeedsPrimaryService = acquisitionDecision == .manage
+            || acquisitionDecision == .reacquireBridge
+        let acquisitionDeferred = acquisitionNeedsPrimaryService && !globalDNS.hasPrimaryService()
         switch acquisitionDecision {
+        case _ where acquisitionDeferred:
+            deferAcquisitionForPrimaryService()
+            action = "await_primary_service"
         case .none:
             break
         case .manage, .reacquireBridge:
@@ -1271,12 +1292,21 @@ public final class NetworkConsistencyController: @unchecked Sendable {
                     changed = true
                 case .managed:
                     acquisitionPolicy.recordManageSucceeded()
+                    if awaitingPrimaryService {
+                        awaitingPrimaryService = false
+                        ServiceLog.notice("event=system_dns_deferred result=resumed")
+                    }
                     bridgeReadyForPolicies = true
                     action = acquisitionDecision == .reacquireBridge
                         ? "reacquire_dns_bridge_and_manage_dns"
                         : "manage_dns"
                     changed = true
                 }
+            } catch GlobalDNSPreferencesError.primaryServiceMissing {
+                // The service went away between the check and the takeover.
+                // Nothing was changed, so there is nothing to roll back.
+                deferAcquisitionForPrimaryService()
+                action = "await_primary_service"
             } catch {
                 acquisitionPolicy.recordManageFailed(
                     nowNanoseconds: DispatchTime.now().uptimeNanoseconds
@@ -1329,7 +1359,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
             // acquisition probes a fresh bridge rather than a wedged one.
             if let bridgeListeners {
                 let rebuilt = bridgeListeners.rebuild()
-                ServiceLog.info("event=dns_bridge_listeners_rebuilt result=\(rebuilt ? "ok" : "failed")")
+                ServiceLog.warning("event=dns_bridge_listeners_rebuilt result=\(rebuilt ? "ok" : "failed")")
             }
         }
 
@@ -1369,7 +1399,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
         case .recovered:
             action = "runtime_recovered"
             changed = true
-            ServiceLog.info("event=network_drift_recovered")
+            ServiceLog.warning("event=network_drift_recovered")
         case .failed:
             safetyState.setRuntimeReady(false)
             if networkOwned {
@@ -1406,19 +1436,26 @@ public final class NetworkConsistencyController: @unchecked Sendable {
             )
             : before
         // Publish the reading so the daemon can answer tray polls without
-        // repeating this work; it is the most expensive part of a poll.
+        // repeating this work; it is the most expensive part of a poll. An
+        // unchanged reading is only confirmed, which writes no file data.
         if let healthSnapshotPath {
-            HealthSnapshotStore.publish(
-                HealthSnapshot(health: after, generation: healthGeneration.current()),
-                to: healthSnapshotPath
-            )
+            let generation = healthGeneration.current()
+            let unchanged = publishedHealth?.health == after
+                && publishedHealth?.generation == generation
+            if !unchanged || !HealthSnapshotStore.confirm(at: healthSnapshotPath) {
+                HealthSnapshotStore.publish(
+                    HealthSnapshot(health: after, generation: generation),
+                    to: healthSnapshotPath
+                )
+                publishedHealth = (after, generation)
+            }
         }
         safetyState.setRuntimeReady(after.networkConsistent)
         if after != previous {
             let transition = UUID().uuidString
             let oldTUN = previous?.tunEnabled.description ?? "unknown"
             let oldDNS = previous?.systemDNSManaged.description ?? "unknown"
-            ServiceLog.info(
+            ServiceLog.notice(
                 "event=network_consistency transition_id=\(transition) " +
                 "source=runtime_observer action=\(action) " +
                 "old_tun_enabled=\(oldTUN) " +
@@ -1441,7 +1478,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
             resolverTopologyUnavailableLogged = false
             guard topology != previousResolverTopology else { return }
             previousResolverTopology = topology
-            ServiceLog.info(
+            ServiceLog.notice(
                 "event=resolver_topology " +
                 "global=\(topology.global.rawValue) " +
                 "primary_scoped=\(topology.primaryScoped.rawValue) " +
@@ -1533,7 +1570,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
         // carrying traffic left no trace anywhere in the logs.
         if reading.outcome != lastLoggedEgressOutcome {
             lastLoggedEgressOutcome = reading.outcome
-            ServiceLog.info("event=egress_probe outcome=\(reading.outcome.rawValue)")
+            ServiceLog.notice("event=egress_probe outcome=\(reading.outcome.rawValue)")
         }
 
         switch egressPolicy.decide(
@@ -1544,7 +1581,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
         case .none:
             return nil
         case .debounce:
-            ServiceLog.info(
+            ServiceLog.warning(
                 "event=egress_probe_failed consecutive=\(egressPolicy.consecutiveFailures)"
             )
             return nil
@@ -1573,6 +1610,20 @@ public final class NetworkConsistencyController: @unchecked Sendable {
             egressPolicy.clearProbeSchedule()
         }
         lastFoldedEgressSequence = egressProbe.latest().sequence
+    }
+
+    /// Waits for a primary network service instead of treating its absence as
+    /// a failed takeover.
+    ///
+    /// During sleep and dark wake macOS drops and restores the primary service
+    /// every minute or so. Each loss used to log an error, roll system DNS back
+    /// and take it over again on the next tick, which on one laptop meant a
+    /// dozen rollbacks in ninety minutes of sleep. The network change that
+    /// brings a service back already schedules an evaluation.
+    private func deferAcquisitionForPrimaryService() {
+        guard !awaitingPrimaryService else { return }
+        awaitingPrimaryService = true
+        ServiceLog.notice("event=system_dns_deferred reason=primary_service_missing")
     }
 
     /// A log-safe identifier for why taking over system DNS failed: the failing
@@ -1645,7 +1696,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
                 try operation()
                 if verify() {
                     if attempt > 1 {
-                        ServiceLog.info(
+                        ServiceLog.warning(
                             "event=network_restore_recovered source=\(source) " +
                             "component=\(component) attempts=\(attempt)"
                         )
@@ -1656,7 +1707,7 @@ public final class NetworkConsistencyController: @unchecked Sendable {
                 // Retry without persisting SystemConfiguration error details.
             }
             if attempt < maximumAttempts {
-                ServiceLog.info(
+                ServiceLog.warning(
                     "event=network_restore_retry source=\(source) " +
                     "component=\(component) attempt=\(attempt)"
                 )

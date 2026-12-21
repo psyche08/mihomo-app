@@ -35,7 +35,7 @@ final class LegacyLocalDoHCleanup: @unchecked Sendable {
         if profile != "absent" || trust != "absent" || files != "absent" {
             let line = "event=legacy_local_doh_cleanup profile=\(profile) " +
                 "trust=\(trust) files=\(files)"
-            if profileConfirmedAbsent { ServiceLog.info(line) } else { ServiceLog.error(line) }
+            if profileConfirmedAbsent { ServiceLog.notice(line) } else { ServiceLog.error(line) }
         }
         return profileConfirmedAbsent
     }

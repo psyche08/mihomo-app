@@ -14,6 +14,17 @@ final class ControlProtocolTests: XCTestCase {
         XCTAssertFalse(ControlRequestAuditPolicy.logsRoutineLifecycle(for: .resolveDNS))
     }
 
+    func testOnlyRequestedChangesReachTheLogFile() {
+        for read in [ControlOperation.appProxyStatus, .componentStatus, .listProfiles, .listConnections,
+                     .status, .controllerRequest, .controllerStreamOpen, .testDelay] {
+            XCTAssertFalse(ControlRequestAuditPolicy.persistsRoutineLifecycle(for: read), read.rawValue)
+        }
+        for change in [ControlOperation.setTUN, .setAppProxyProcesses, .importProfile, .deleteProfile,
+                       .upgradeComponents, .restartAgent, .selectProxy] {
+            XCTAssertTrue(ControlRequestAuditPolicy.persistsRoutineLifecycle(for: change), change.rawValue)
+        }
+    }
+
     func testRemovedLocalDoHOperationsNoLongerDecode() {
         for removed in ["local-doh.status", "local-doh.install", "local-doh.trust-certificate", "local-doh.prepare-certificate-trust", "runtime.set-dns-mode"] {
             XCTAssertNil(ControlOperation(rawValue: removed), removed)

@@ -89,7 +89,7 @@ final class ControlDispatcher: @unchecked Sendable {
             return
         }
         if components.requiresDaemonRestart {
-            ServiceLog.info("event=component_update result=restart_after_interrupted_recovery")
+            ServiceLog.notice("event=component_update result=restart_after_interrupted_recovery")
             logInitialRuntimeStartup(result: "daemon_restart_required")
             scheduleDaemonRestart()
             return
@@ -113,7 +113,7 @@ final class ControlDispatcher: @unchecked Sendable {
         if profiles.activationRequired {
             do {
                 try components.commitPendingBootValidation()
-                ServiceLog.info("event=initial_runtime result=awaiting_profile")
+                ServiceLog.notice("event=initial_runtime result=awaiting_profile")
                 logInitialRuntimeStartup(result: "awaiting_profile")
             } catch {
                 let rolledBack = components.rollbackPendingBootValidation()
@@ -143,7 +143,7 @@ final class ControlDispatcher: @unchecked Sendable {
             try resumeEnhancedRuntimeLocked()
             try components.commitPendingBootValidation()
             do { try refreshSystemProxy(restoreSavedChoice: true) } catch { ServiceLog.error("event=system_proxy_restore result=failed") }
-            ServiceLog.info("event=initial_runtime result=ready")
+            ServiceLog.notice("event=initial_runtime result=ready")
             logInitialRuntimeStartup(result: "ready")
         } catch {
             let restored = agent.stopAndRestoreVerified()
@@ -163,7 +163,7 @@ final class ControlDispatcher: @unchecked Sendable {
     }
 
     private func logInitialRuntimeStartup(result: String) {
-        ServiceLog.info(
+        ServiceLog.notice(
             "event=daemon_startup phase=initial_runtime_complete result=\(result) " +
             "elapsed_ms=\(startupClock.elapsedMilliseconds())"
         )
@@ -181,8 +181,11 @@ final class ControlDispatcher: @unchecked Sendable {
         let auditRoutineLifecycle = ControlRequestAuditPolicy.logsRoutineLifecycle(
             for: request.operation
         )
+        let auditLevel: ServiceLogLevel = ControlRequestAuditPolicy.persistsRoutineLifecycle(
+            for: request.operation
+        ) ? .notice : .info
         if auditRoutineLifecycle {
-            ServiceLog.info("event=control_request operation=\(operation) phase=started")
+            ServiceLog.log(auditLevel, "event=control_request operation=\(operation) phase=started")
         }
         guard request.version == mihomoControlProtocolVersion else {
             ServiceLog.error("event=control_request operation=\(operation) result=unsupported_version")
@@ -208,7 +211,7 @@ final class ControlDispatcher: @unchecked Sendable {
             // unlock through either descriptor would release the long-lived
             // transaction boundary.
             if components.ownsPendingMutationFileLock {
-                ServiceLog.error("event=control_request operation=\(operation) result=mutation_busy")
+                ServiceLog.warning("event=control_request operation=\(operation) result=mutation_busy")
                 return ControlResponse(
                     success: false,
                     error: "a component update is awaiting daemon validation"
@@ -217,7 +220,7 @@ final class ControlDispatcher: @unchecked Sendable {
             do {
                 externalMutationFileLock = try ComponentMutationFileLock()
             } catch ComponentMutationLockError.busy {
-                ServiceLog.error("event=control_request operation=\(operation) result=mutation_busy")
+                ServiceLog.warning("event=control_request operation=\(operation) result=mutation_busy")
                 return ControlResponse(
                     success: false,
                     error: "another privileged MihomoBox mutation is running"
@@ -392,7 +395,7 @@ final class ControlDispatcher: @unchecked Sendable {
                 do { try refreshSystemProxy(restoreSavedChoice: request.operation == .startAgent) } catch { ServiceLog.error("event=system_proxy_reconcile result=failed") }
             }
             if auditRoutineLifecycle {
-                ServiceLog.info("event=control_request operation=\(operation) result=success")
+                ServiceLog.log(auditLevel, "event=control_request operation=\(operation) result=success")
             }
             return ControlResponse(success: true, payload: payload)
         } catch ControllerBrokerCriticalError.unsafeGlobalRuntime {
@@ -550,10 +553,10 @@ final class ControlDispatcher: @unchecked Sendable {
                 }
                 // Controller verification follows the matching agent snapshot;
                 // polling pending generations must not create an active probe loop.
-                ServiceLog.info("event=runtime_validation phase=health_ready elapsed_ms=\(clock.elapsedMilliseconds())")
+                ServiceLog.notice("event=runtime_validation phase=health_ready elapsed_ms=\(clock.elapsedMilliseconds())")
                 blockers = ["routes"]
                 try controller.ensureRuntimeRoutes(requireSafeGlobal: agent.expectsEnhancedTUN)
-                ServiceLog.info("event=runtime_validation phase=routes_verified elapsed_ms=\(clock.elapsedMilliseconds())")
+                ServiceLog.notice("event=runtime_validation phase=routes_verified elapsed_ms=\(clock.elapsedMilliseconds())")
                 return
             } catch ControllerBrokerCriticalError.unsafeGlobalRuntime {
                 throw ControllerBrokerCriticalError.unsafeGlobalRuntime
@@ -630,13 +633,13 @@ final class ControlServer: @unchecked Sendable {
         }
         self.listener = listener
         xpc_connection_resume(listener)
-        ServiceLog.info("event=control_server_started")
+        ServiceLog.notice("event=control_server_started")
     }
 
     func stop() {
         if let listener { xpc_connection_cancel(listener) }
         listener = nil
-        ServiceLog.info("event=control_server_stopped")
+        ServiceLog.notice("event=control_server_stopped")
     }
 
     private func accept(_ peer: xpc_connection_t) {

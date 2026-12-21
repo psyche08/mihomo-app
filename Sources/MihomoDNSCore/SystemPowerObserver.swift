@@ -71,7 +71,7 @@ public final class SystemPowerObserver: @unchecked Sendable {
         rootPort = connection
         notificationPort = port
         notifier = object
-        ServiceLog.info("event=power_observer_started")
+        ServiceLog.notice("event=power_observer_started")
     }
 
     public func stop() {

@@ -1,5 +1,6 @@
 import CMihomoDNSSystem
 import Foundation
+import os
 
 public final class RotatingFileWriter: @unchecked Sendable {
     public static let maximumFileBytes: UInt64 = 100 * 1_024 * 1_024
@@ -154,9 +155,9 @@ public final class SanitizedProcessLogAccumulator: @unchecked Sendable {
     private var infos = 0
     private var warnings = 0
     private var errors = 0
-    private var retainedErrors: [String] = []
+    private var retainedErrors = RetainedProcessLogSample()
     private let maximumRetainedErrors: Int
-    private var retainedWarnings: [String] = []
+    private var retainedWarnings = RetainedProcessLogSample()
     private let maximumRetainedWarnings: Int
 
     public init(
@@ -233,38 +234,92 @@ public final class SanitizedProcessLogAccumulator: @unchecked Sendable {
     /// fails by timing out, the kernel reports that at warning, and the logs
     /// held a number and nothing else. Same redaction as errors.
     private func retainWarning(_ line: Data) {
-        guard retainedWarnings.count < maximumRetainedWarnings,
-              let text = String(data: line, encoding: .utf8) else {
-            return
-        }
-        retainedWarnings.append(SanitizedProcessLogRedaction.redact(text))
+        guard let text = String(data: line, encoding: .utf8) else { return }
+        retainedWarnings.retain(text, limit: maximumRetainedWarnings)
     }
 
     private func retainError(_ line: Data) {
-        guard retainedErrors.count < maximumRetainedErrors,
-              let text = String(data: line, encoding: .utf8) else {
-            return
-        }
-        retainedErrors.append(SanitizedProcessLogRedaction.redact(text))
+        guard let text = String(data: line, encoding: .utf8) else { return }
+        retainedErrors.retain(text, limit: maximumRetainedErrors)
     }
 
-    private func emit() -> Data {
-        let timestamp = ISO8601DateFormatter().string(from: Date())
-        let message =
-            "\(timestamp) level=info event=mihomo_output_summary " +
-            "lines=\(lines) bytes=\(bytes) info=\(infos) warning=\(warnings) error=\(errors)\n"
+    /// Returns the window's record for `mihomo.log`, or nil for a window that
+    /// held nothing above info.
+    ///
+    /// A healthy kernel prints only info, which is counted and never kept, so
+    /// writing its summary recorded nothing but a line count — every 512 lines,
+    /// around the clock. Such a window now goes to the in-memory unified log
+    /// only; a window with a warning or an error is written at that level.
+    private func emit() -> Data? {
+        let level: ServiceLogLevel = errors > 0 ? .error : warnings > 0 ? .warning : .info
+        let summary =
+            "event=mihomo_output_summary " +
+            "lines=\(lines) bytes=\(bytes) info=\(infos) warning=\(warnings) error=\(errors)"
         // The retained errors follow the summary, so the counts stay the first
         // thing read while the detail sits with them.
-        let detail = (retainedErrors + retainedWarnings).map { "\($0)\n" }.joined()
-        let record = Data((message + detail).utf8)
-        retainedErrors.removeAll(keepingCapacity: true)
-        retainedWarnings.removeAll(keepingCapacity: true)
+        let detail = (retainedErrors.lines() + retainedWarnings.lines()).map { "\($0)\n" }.joined()
+        retainedErrors = RetainedProcessLogSample()
+        retainedWarnings = RetainedProcessLogSample()
         lines = 0
         bytes = 0
         infos = 0
         warnings = 0
         errors = 0
-        return record
+        guard ServiceLog.persists(level) else {
+            ServiceLog.info(summary)
+            return nil
+        }
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        return Data("\(timestamp) level=\(level.label) \(summary)\n\(detail)".utf8)
+    }
+}
+
+/// The kept text of one level's lines in a window, one entry per kind of line.
+///
+/// A fault repeats: a switch of network interface produced about ten thousand
+/// identical bind failures in twenty seconds, differing only in their time and
+/// source port, and each window kept sixteen copies of the same sentence. Lines
+/// that differ only in their timestamp and numbers are now kept once, with how
+/// many times they occurred, so a window's sample shows distinct failures.
+struct RetainedProcessLogSample {
+    private var entries: [(text: String, key: String, count: Int)] = []
+
+    mutating func retain(_ line: String, limit: Int) {
+        let key = Self.key(for: line)
+        if let index = entries.firstIndex(where: { $0.key == key }) {
+            entries[index].count += 1
+            return
+        }
+        guard entries.count < limit else { return }
+        entries.append((SanitizedProcessLogRedaction.redact(line), key, 1))
+    }
+
+    func lines() -> [String] {
+        entries.map { $0.count > 1 ? "\($0.text) repeated=\($0.count)" : $0.text }
+    }
+
+    /// The line without its `time="…"` field and with every run of digits
+    /// replaced, so ports, addresses and durations do not split one fault into
+    /// many.
+    static func key(for line: String) -> String {
+        var text = Substring(line)
+        if let start = text.range(of: "time=\""),
+           let end = text[start.upperBound...].firstIndex(of: "\"") {
+            text.removeSubrange(start.lowerBound...end)
+        }
+        var key = ""
+        key.reserveCapacity(text.utf8.count)
+        var inDigits = false
+        for character in text {
+            if character.isASCII, character.isNumber {
+                if !inDigits { key.append("#") }
+                inDigits = true
+            } else {
+                key.append(character)
+                inDigits = false
+            }
+        }
+        return key
     }
 }
 
@@ -306,12 +361,48 @@ private extension UInt64 {
     }
 }
 
+/// Severity of a root-service log record.
+///
+/// Only `notice` and above reach the log files. `info` is for routine access
+/// and healthy periodic records — a tray poll, a read-only control request, a
+/// healthy DNS minute — which describe nothing that changed and, written to
+/// disk, made up nearly all of the daemon log while costing the most writes.
+/// They still go to the in-memory unified log, so a live session can watch
+/// them with `log stream --info`.
+public enum ServiceLogLevel: Int, Comparable, Sendable {
+    case info
+    case notice
+    case warning
+    case error
+
+    public var label: String {
+        switch self {
+        case .info: return "info"
+        case .notice: return "notice"
+        case .warning: return "warning"
+        case .error: return "error"
+        }
+    }
+
+    public static func < (lhs: ServiceLogLevel, rhs: ServiceLogLevel) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
 public enum ServiceLog {
+    /// The lowest level written to the log file.
+    public static let minimumPersistedLevel = ServiceLogLevel.notice
+    /// Unified-log subsystem for the root services. Records are emitted at the
+    /// unified log's own info level, which macOS keeps in memory only: the log
+    /// files are the durable record, so nothing is persisted twice.
+    public static let subsystem = "dev.linsheng.mihomo.daemon"
+
     private static let lock = NSLock()
     private static var logPath = "/Library/Logs/Mihomo App/mihomo-daemon.log"
     private static var crashLogPath = "/Library/Logs/Mihomo App/mihomo-daemon-crash.log"
     private static var writer = RotatingFileWriter(path: logPath)
     private static var crashWriter = RotatingFileWriter(path: crashLogPath)
+    private static var logger = Logger(subsystem: subsystem, category: "mihomo-daemon")
 
     public static func configure(logPath: String, crashLogPath: String) {
         lock.lock()
@@ -319,15 +410,42 @@ public enum ServiceLog {
         self.crashLogPath = crashLogPath
         writer = RotatingFileWriter(path: logPath)
         crashWriter = RotatingFileWriter(path: crashLogPath)
+        logger = Logger(
+            subsystem: subsystem,
+            category: URL(fileURLWithPath: logPath).deletingPathExtension().lastPathComponent
+        )
         lock.unlock()
     }
 
+    /// Whether a record at `level` is written to the log file.
+    public static func persists(_ level: ServiceLogLevel) -> Bool {
+        level >= minimumPersistedLevel
+    }
+
+    /// A record whose level is decided at run time, such as a summary that is
+    /// routine when healthy and a warning when not.
+    public static func log(_ level: ServiceLogLevel, _ message: String) {
+        write(level: level, message: message)
+    }
+
+    /// Routine access and healthy periodic records. Never written to disk.
     public static func info(_ message: String) {
-        write(level: "info", message: message)
+        write(level: .info, message: message)
+    }
+
+    /// Lifecycle events and state changes: a start, a stop, a profile import,
+    /// DNS taken over or released.
+    public static func notice(_ message: String) {
+        write(level: .notice, message: message)
+    }
+
+    /// Degraded or recovered conditions that did not fail an operation.
+    public static func warning(_ message: String) {
+        write(level: .warning, message: message)
     }
 
     public static func error(_ message: String) {
-        write(level: "error", message: message)
+        write(level: .error, message: message)
     }
 
     public static func installCrashSignalHandlers() {
@@ -346,11 +464,13 @@ public enum ServiceLog {
         lock.unlock()
     }
 
-    private static func write(level: String, message: String) {
+    private static func write(level: ServiceLogLevel, message: String) {
         lock.lock()
         defer { lock.unlock() }
+        logger.info("level=\(level.label, privacy: .public) \(message, privacy: .public)")
+        guard persists(level) else { return }
         let timestamp = ISO8601DateFormatter().string(from: Date())
-        let data = Data("\(timestamp) level=\(level) \(message)\n".utf8)
+        let data = Data("\(timestamp) level=\(level.label) \(message)\n".utf8)
         if !writer.append(data) {
             FileHandle.standardError.write(data)
         }

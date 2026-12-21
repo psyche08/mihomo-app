@@ -57,7 +57,7 @@ public final class LoopbackAliasManager: @unchecked Sendable {
             _ = mihomo_dns_remove_ipv4_alias(interfaceName, address)
             throw error
         }
-        ServiceLog.info("event=loopback_alias_ready existing=false")
+        ServiceLog.notice("event=loopback_alias_ready existing=false")
     }
 
     public func removeIfManaged() throws {
@@ -67,6 +67,6 @@ public final class LoopbackAliasManager: @unchecked Sendable {
             throw LoopbackAliasError.operationFailed("remove", result)
         }
         try FileManager.default.removeItem(atPath: markerPath)
-        ServiceLog.info("event=loopback_alias_removed")
+        ServiceLog.notice("event=loopback_alias_removed")
     }
 }

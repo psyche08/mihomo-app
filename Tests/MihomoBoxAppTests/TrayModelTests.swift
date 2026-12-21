@@ -79,6 +79,11 @@ final class TrayModelTests: XCTestCase {
   func testUpdateMenuAvailabilityCanChangeWithoutSnapshotRebuild() {
     XCTAssertFalse(TrayUpdateAvailabilityPolicy.isEnabled(canCheckForUpdates: false))
     XCTAssertTrue(TrayUpdateAvailabilityPolicy.isEnabled(canCheckForUpdates: true))
+    XCTAssertEqual(TrayUpdateAvailabilityPolicy.title(disabledForDevelopment: false), "Check for Updates…")
+    XCTAssertEqual(
+      TrayUpdateAvailabilityPolicy.title(disabledForDevelopment: true),
+      "Updates Off in Development Build"
+    )
   }
 
   func testTrayPollingIsFastOnlyDuringStartupAndSlowWhileHealthy() {

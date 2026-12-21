@@ -55,6 +55,7 @@ final class TrayStateCoordinator: TrayService {
   var onSnapshot: (@MainActor (TraySnapshot) -> Void)?
   private(set) var currentSnapshot = TraySnapshot()
   var canCheckForUpdates: Bool { updates.canCheckForUpdates }
+  var updatesDisabledForDevelopment: Bool { updates.disabledForDevelopment }
 
   private let control: TrayControlClient
   private let appProxyControl: AppProxyCoordinator
@@ -200,7 +201,10 @@ final class TrayStateCoordinator: TrayService {
         var savedSwitches = self.currentSnapshot
         savedSwitches.appProxyRequested = self.appProxyControl.requestedState
         self.publish(savedSwitches)
-        if let routing = try? await ControlGateway().fetchAppProxyRouting(),
+        // A build without the App Proxy extension has nothing to report, so
+        // it does not ask the daemon for routing it cannot use.
+        if await self.appProxyControl.isAvailable(),
+           let routing = try? await self.control.appProxyRouting(),
            let state = try? await self.appProxyControl.status(settings: routing.settings) {
           var value = self.currentSnapshot
           value.appProxyEnabled = state.available ? state.enabled : nil
@@ -254,8 +258,8 @@ final class TrayStateCoordinator: TrayService {
     do {
       try await withShellMutation {
         let settings: AppProxySettings
-        if enabled { settings = try await ControlGateway().fetchAppProxyRouting().settings }
-        else { settings = (try? await ControlGateway().fetchAppProxyRouting().settings) ?? AppProxySettings() }
+        if enabled { settings = try await self.control.appProxyRouting().settings }
+        else { settings = (try? await self.control.appProxyRouting().settings) ?? AppProxySettings() }
         try await self.appProxyControl.setEnabled(enabled, settings: settings)
         let status = try await self.appProxyControl.status(settings: settings)
         guard status.enabled == enabled else { throw TrayControlError.readbackMismatch("App Proxy") }
@@ -778,7 +782,7 @@ final class TrayStateCoordinator: TrayService {
     loginDefaultDoneOrInFlight = true
     do {
       let outcome = try await login.applyDefault()
-      AppLog.info("event=login_autostart_default result=\(outcome.rawValue)")
+      AppLog.notice("event=login_autostart_default result=\(outcome.rawValue)")
       loginDefaultDoneOrInFlight = true
     } catch {
       loginDefaultFailures += 1
@@ -828,7 +832,7 @@ final class TrayStateCoordinator: TrayService {
   private func refreshLaunchDaemonDefinition() {
     let state = LaunchDaemonDefinition.state(bundleURL: Bundle.main.bundleURL)
     if state == .outdated, launchDaemonDefinition != .outdated {
-      AppLog.info("event=launch_daemon_definition result=outdated action=repair_recommended")
+      AppLog.warning("event=launch_daemon_definition result=outdated action=repair_recommended")
     }
     launchDaemonDefinition = state
   }

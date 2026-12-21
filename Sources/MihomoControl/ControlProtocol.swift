@@ -69,6 +69,31 @@ public enum ControlRequestAuditPolicy {
             return true
         }
     }
+
+    /// Whether a successful request's lifecycle is written to the daemon's log
+    /// file, rather than kept only in the in-memory unified log.
+    ///
+    /// Reads are access records: the tray, the dashboard and `mihomoboxctl`
+    /// repeat them all day, and a healthy week left hundreds of thousands of
+    /// success lines on disk that recorded no change. Changes someone asked for
+    /// stay on disk. Generic controller requests stay in memory: most are the
+    /// dashboard's reads, and the broker records the changes among them.
+    public static func persistsRoutineLifecycle(for operation: ControlOperation) -> Bool {
+        switch operation {
+        case .startAgent, .stopAgent, .restartAgent, .upgradeComponents,
+             .setTUN, .setSystemProxy, .setOutboundMode, .selectProxy,
+             .refreshProxyProvider, .closeAllConnections,
+             .setAppProxyRouting, .setAppProxyProcesses,
+             .importProfile, .switchProfile, .reloadProfile, .deleteProfile:
+            return true
+        case .ping, .status, .trayState, .snapshot, .componentStatus, .testDelay,
+             .controllerVersion, .listRules, .listProxyProviders, .listRuleProviders,
+             .listConnections, .controllerRequest, .controllerStreamMessage,
+             .controllerStreamOpen, .controllerStreamNext, .controllerStreamClose,
+             .appProxyStatus, .resolveDNS, .listProfiles:
+            return false
+        }
+    }
 }
 
 public enum ManagedComponent: String, Codable, CaseIterable, Sendable {

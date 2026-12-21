@@ -132,7 +132,7 @@ final class SupervisedDNSListeners: DNSBridgeListenerControl, @unchecked Sendabl
                 lock.lock()
                 lastRebindFailure[transport] = nil
                 lock.unlock()
-                ServiceLog.info("event=\(role.eventPrefix)_rebound protocol=\(transport.rawValue)")
+                ServiceLog.warning("event=\(role.eventPrefix)_rebound protocol=\(transport.rawValue)")
             } catch {
                 listening = false
                 let fields = DNSListenerErrorClassifier.fields(for: error)

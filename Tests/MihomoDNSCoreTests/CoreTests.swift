@@ -109,6 +109,30 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(mihomo_dns_route_event_mask_for_type(UInt8(RTM_MISS)), 0)
     }
 
+    func testClonedAndLinkLayerRoutesAreNotNetworkChanges() {
+        let defaultRoute = RTF_UP | RTF_GATEWAY | RTF_STATIC | RTF_PRCLONING
+        XCTAssertEqual(
+            mihomo_dns_route_event_mask_for_message(UInt8(RTM_ADD), Int32(defaultRoute)),
+            UInt32(MIHOMO_DNS_ROUTE_EVENT_ROUTE)
+        )
+        XCTAssertEqual(
+            mihomo_dns_route_event_mask_for_message(UInt8(RTM_DELETE), Int32(RTF_UP | RTF_STATIC)),
+            UInt32(MIHOMO_DNS_ROUTE_EVENT_ROUTE)
+        )
+        // A host route cloned for one destination, as connections create.
+        let cloned = RTF_UP | RTF_GATEWAY | RTF_HOST | RTF_WASCLONED | RTF_IFSCOPE
+        XCTAssertEqual(mihomo_dns_route_event_mask_for_message(UInt8(RTM_ADD), Int32(cloned)), 0)
+        XCTAssertEqual(mihomo_dns_route_event_mask_for_message(UInt8(RTM_DELETE), Int32(cloned)), 0)
+        // A neighbour's link-layer entry.
+        let neighbour = RTF_UP | RTF_HOST | RTF_LLINFO
+        XCTAssertEqual(mihomo_dns_route_event_mask_for_message(UInt8(RTM_ADD), Int32(neighbour)), 0)
+        // Flags only qualify route messages.
+        XCTAssertEqual(
+            mihomo_dns_route_event_mask_for_message(UInt8(RTM_NEWADDR), Int32(RTF_WASCLONED)),
+            UInt32(MIHOMO_DNS_ROUTE_EVENT_ADDRESS)
+        )
+    }
+
     func testRouteOwnershipRejectsStoppedAndPreexistingTunnels() {
         XCTAssertNil(
             RuntimeRouteOwnership.ownedInterface(
@@ -1227,6 +1251,46 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(HealthSnapshotStore.read(from: path, now: captured.addingTimeInterval(-30)))
     }
 
+    func testConfirmedHealthStaysFreshWithoutARewrite() throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-\(UUID().uuidString).json")
+            .path
+        defer { HealthSnapshotStore.remove(at: path) }
+        XCTAssertFalse(HealthSnapshotStore.confirm(at: path), "nothing to confirm before a publish")
+
+        let health = NetworkConsistencyHealth(
+            controllerReachable: true,
+            tunEnabled: false,
+            tunInterface: nil,
+            fakeIPMode: true,
+            fakeIPRouteReady: true,
+            dnsBridgeReady: true,
+            mihomoDNSReady: true,
+            systemDNSManaged: true,
+            networkConsistent: true
+        )
+        let captured = Date().addingTimeInterval(-60)
+        HealthSnapshotStore.publish(
+            HealthSnapshot(health: health, generation: "g", capturedAt: captured),
+            to: path
+        )
+        let inode = try XCTUnwrap(
+            try FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? Int
+        )
+        let now = Date()
+        XCTAssertNil(HealthSnapshotStore.read(from: path, now: now), "a minute-old reading is stale")
+
+        // The observer confirms an unchanged reading in place.
+        XCTAssertTrue(HealthSnapshotStore.confirm(at: path, now: now))
+        XCTAssertEqual(HealthSnapshotStore.read(from: path, now: now.addingTimeInterval(5)), health)
+        XCTAssertNil(HealthSnapshotStore.read(from: path, now: now.addingTimeInterval(7)))
+        XCTAssertEqual(
+            try FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? Int,
+            inode,
+            "confirming does not replace the file"
+        )
+    }
+
     func testConfigurationStillDecodesWithoutNewerKeys() throws {
         // A daemon.json written by an older version must keep decoding. Adding
         // `healthSnapshotPath` as a stored property made Codable require the
@@ -1879,11 +1943,45 @@ final class CoreTests: XCTestCase {
             maximumRetainedErrors: 64,
             maximumRetainedWarnings: 4
         )
-        let raw = Data((0 ..< 200).map { "level=warning slow dial number \($0)\n" }.joined().utf8)
+        let kinds = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
+        let raw = Data((0 ..< 200).map { "level=warning slow dial via \(kinds[$0 % kinds.count])\n" }
+            .joined().utf8)
         let summary = try XCTUnwrap(accumulator.ingest(raw))
         let text = try XCTUnwrap(String(data: summary, encoding: .utf8))
         XCTAssertTrue(text.contains("warning=200"), "the count stays exact")
-        XCTAssertEqual(text.components(separatedBy: "slow dial number").count - 1, 4)
+        XCTAssertEqual(text.components(separatedBy: "slow dial via").count - 1, 4)
+        XCTAssertTrue(text.contains("slow dial via alpha repeated=25"))
+    }
+
+    func testRepeatedFaultIsKeptOnceWithItsCount() throws {
+        // A switch of network interface printed thousands of bind failures that
+        // differed only in their time and source port.
+        let accumulator = SanitizedProcessLogAccumulator(maximumLines: 300)
+        let raw = Data((0 ..< 300).map {
+            "time=\"2026-12-18T09:55:\(10 + $0 % 40).\($0)+08:00\" level=warning " +
+            "msg=\"[UDP] 198.18.0.1:\(50_000 + $0) --> 8.8.8.8:53 error: listen udp :0: device not configured\"\n"
+        }.joined().utf8)
+        let summary = try XCTUnwrap(accumulator.ingest(raw))
+        let text = try XCTUnwrap(String(data: summary, encoding: .utf8))
+        XCTAssertTrue(text.contains("level=warning event=mihomo_output_summary"))
+        XCTAssertTrue(text.contains("warning=300"))
+        XCTAssertEqual(text.components(separatedBy: "device not configured").count - 1, 1)
+        XCTAssertTrue(text.contains("repeated=300"))
+    }
+
+    func testHealthyKernelOutputIsNotWritten() throws {
+        // Info is counted and never kept, so a window of it records nothing
+        // worth a write.
+        let accumulator = SanitizedProcessLogAccumulator(maximumLines: 3)
+        let raw = Data((0 ..< 3).map { "level=info [TCP] connection \($0) matched\n" }.joined().utf8)
+        XCTAssertNil(accumulator.ingest(raw))
+        XCTAssertNil(accumulator.finish())
+
+        let errorWindow = SanitizedProcessLogAccumulator(maximumLines: 2)
+        let failure = Data("level=info fine\nlevel=error dial failed\n".utf8)
+        let summary = try XCTUnwrap(errorWindow.ingest(failure))
+        let text = try XCTUnwrap(String(data: summary, encoding: .utf8))
+        XCTAssertTrue(text.contains("level=error event=mihomo_output_summary"))
     }
 
     func testRetainedErrorsDropCredentialsButKeepTheFailure() {
@@ -1937,11 +2035,13 @@ final class CoreTests: XCTestCase {
             maximumLines: 100,
             maximumRetainedErrors: 3
         )
-        let raw = Data((0 ..< 100).map { "level=error failure number \($0)\n" }.joined().utf8)
+        let kinds = ["refused", "reset", "timeout", "unreachable", "closed"]
+        let raw = Data((0 ..< 100).map { "level=error failure \(kinds[$0 % kinds.count])\n" }
+            .joined().utf8)
         let summary = try XCTUnwrap(accumulator.ingest(raw))
         let text = try XCTUnwrap(String(data: summary, encoding: .utf8))
         XCTAssertTrue(text.contains("error=100"))
-        XCTAssertEqual(text.components(separatedBy: "failure number").count - 1, 3)
+        XCTAssertEqual(text.components(separatedBy: "level=error failure").count - 1, 3)
     }
 
     func testSanitizedProcessLogMigrationRemovesLegacyAndV1GenerationsOnlyOnce() throws {

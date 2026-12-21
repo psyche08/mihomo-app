@@ -38,9 +38,9 @@ ServiceLog.configure(
         : "/Library/Logs/Mihomo App/mihomo-agent-crash.log"
 )
 ServiceLog.installCrashSignalHandlers()
-ServiceLog.info("event=agent_started pid=\(getpid())")
+ServiceLog.notice("event=agent_started pid=\(getpid())")
 if !commandMode {
-    ServiceLog.info(
+    ServiceLog.notice(
         "event=agent_startup phase=process_started elapsed_ms=\(startupClock.elapsedMilliseconds())"
     )
 }
@@ -90,7 +90,7 @@ if let index = arguments.firstIndex(of: "--set-enhanced-tun") {
             arguments[index + 1] == "enabled",
             configurationPath: configPath
         )
-        ServiceLog.info("event=agent_command command=set_enhanced_tun result=success")
+        ServiceLog.notice("event=agent_command command=set_enhanced_tun result=success")
         exit(0)
     } catch {
         ServiceLog.error("event=agent_command command=set_enhanced_tun result=failed")
@@ -113,7 +113,7 @@ if arguments.contains("--configure-profile") || arguments.contains("--restore-pr
     do {
         if arguments.contains("--restore-profile") {
             try MihomoConfigurator.restore(config: profilePath, backup: backupPath)
-            ServiceLog.info("event=agent_command command=restore_profile result=success")
+            ServiceLog.notice("event=agent_command command=restore_profile result=success")
         } else {
             try MihomoConfigurator.apply(MihomoConfigurator.Paths(
                 config: profilePath,
@@ -123,7 +123,7 @@ if arguments.contains("--configure-profile") || arguments.contains("--restore-pr
                 daemonConfig: option("--daemon-config"),
                 runtimeConfig: option("--runtime-config")
             ))
-            ServiceLog.info("event=agent_command command=configure_profile result=success")
+            ServiceLog.notice("event=agent_command command=configure_profile result=success")
         }
         exit(0)
     } catch {
@@ -141,9 +141,9 @@ do {
         exit(0)
     }
     if arguments.contains("--restore-system-dns") {
-        ServiceLog.info("event=agent_command command=restore_system_dns phase=started")
+        ServiceLog.notice("event=agent_command command=restore_system_dns phase=started")
         try ProxyService.restoreSystemDNS(configuration: configuration)
-        ServiceLog.info("event=agent_command command=restore_system_dns result=success")
+        ServiceLog.notice("event=agent_command command=restore_system_dns result=success")
         print("system DNS restored")
         exit(0)
     }
@@ -223,7 +223,7 @@ do {
         signal(value, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: value, queue: signalQueue)
         source.setEventHandler {
-            ServiceLog.info("event=agent_shutdown_requested signal=\(value)")
+            ServiceLog.notice("event=agent_shutdown_requested signal=\(value)")
             semaphore.signal()
         }
         source.resume()
@@ -258,12 +258,12 @@ do {
     reloadSource.resume()
 
     try service.start()
-    ServiceLog.info(
+    ServiceLog.notice(
         "event=agent_startup phase=service_ready elapsed_ms=\(startupClock.elapsedMilliseconds())"
     )
     semaphore.wait()
     parentWatchdog?.cancel()
-    ServiceLog.info("event=agent_stopping")
+    ServiceLog.notice("event=agent_stopping")
     service.stop()
     _ = (sources, reloadSource)
 } catch {

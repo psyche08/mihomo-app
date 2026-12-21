@@ -768,16 +768,42 @@ importing or refreshing requires supplying them again.
 
 Each root-service file is limited to 100 MiB and keeps three numbered
 generations (`.1` through `.3`). Normal logs are batch-written at most once per
-second or when 64 KiB is ready. `mihomo.log` contains aggregate output counts
-rather than raw Mihomo lines. The crash logs are independent of normal rotation
-so a panic or fatal-signal record survives even when the main log rolls. The
-native App writes its bounded diagnostics to the macOS unified log under
-subsystem `dev.linsheng.mihomo-app`; old files under
+second or when 64 KiB is ready. The crash logs are independent of normal
+rotation so a panic or fatal-signal record survives even when the main log
+rolls. The native App writes its bounded diagnostics to the macOS unified log
+under subsystem `dev.linsheng.mihomo-app`; old files under
 `~/Library/Logs/MihomoBox` are legacy artifacts and are not current 0.8 logs.
 The tray's `Tools > Open Diagnostic Logs…` command opens Console and the daemon
-log folder. Healthy tray-state reads do not produce per-request success lines,
-and healthy DNS forwarding is summarized once per minute; errors, degraded DNS
-windows, mutations, and lifecycle transitions retain prompt audit records.
+log folder.
+
+The files hold only `level=notice`, `level=warning` and `level=error` records:
+lifecycle and state changes, changes someone asked for, recoveries, retries and
+failures. Access records stay off disk. They are logged at info to the unified
+log under subsystem `dev.linsheng.mihomo.daemon` (category `mihomo-daemon`,
+`mihomo-agent` or `mihomo-agent-command`), which keeps info in memory only:
+successful reads over XPC (tray state, App Proxy status, component status,
+profile lists, dashboard and controller reads, controller streams), peer
+connections, healthy one-minute DNS forwarding summaries, revalidation requests
+and successful agent checks. A request that changes something (TUN, system
+proxy, outbound mode or selection, profiles, App Proxy routing, agent
+lifecycle, component updates) keeps its `control_request` started and success
+lines at notice. A DNS forwarding window with any failure is written at once as
+a warning. Read the access records live with:
+
+```bash
+log stream --info --style compact --predicate 'subsystem == "dev.linsheng.mihomo.daemon"'
+```
+
+`mihomo.log` never holds raw Mihomo output. For each window of 512 lines or
+256 KiB that contained a warning or an error, it holds one summary at that
+level with the window's counts, then a bounded, credential-stripped sample of
+the error and warning lines. Lines that differ only in their time and numbers
+(ports, addresses, durations) are kept once with `repeated=N`. A window with
+only info lines is not written.
+
+`runtime-health.json` is rewritten only when the agent's reading changes. An
+unchanged reading is confirmed every two seconds by moving the file's
+modification time forward, and readers judge freshness by that time.
 
 The user paths stage local tray imports before daemon installation. When a
 profile accompanies first installation, the unprivileged App freezes its
@@ -869,6 +895,7 @@ tail -f '/Library/Logs/Mihomo App/mihomo.log'
 tail -f '/Library/Logs/Mihomo App/mihomo-daemon-crash.log'
 tail -f '/Library/Logs/Mihomo App/mihomo-agent-crash.log'
 log stream --style compact --predicate 'subsystem == "dev.linsheng.mihomo-app"'
+log stream --info --style compact --predicate 'subsystem == "dev.linsheng.mihomo.daemon"'
 log show --last 10m --style compact \
   --predicate 'subsystem == "dev.linsheng.mihomo-app" AND eventMessage CONTAINS "event=app_startup"'
 grep 'event=daemon_startup' '/Library/Logs/Mihomo App/mihomo-daemon.log'
@@ -972,8 +999,9 @@ The extension itself waits at most 6 seconds. Check, in order:
 - `mihomo-daemon.log` for `result=peer_not_permitted role=<role>`. The daemon
   serves `dns.resolve` only to a peer whose code satisfies identifier
   `dev.linsheng.mihomo-app.app-proxy` plus the release certificate family,
-  logged once per connection as `event=control_peer_classified
-  role=app_proxy_extension`. `role=controller` on `dns.resolve` means the
+  logged at info once per connection as `event=control_peer_classified
+  role=app_proxy_extension` (in `log stream --info` for subsystem
+  `dev.linsheng.mihomo.daemon`, not in the file). `role=controller` on `dns.resolve` means the
   caller is not that extension; `role=app_proxy_extension` on any other
   operation means the extension asked for something it may not call.
 - Whether the sandboxed extension can look up the Mach service at all. Its

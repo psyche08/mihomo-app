@@ -344,8 +344,13 @@ It uses `SCPreferencesPathGetValue` and `SCPreferencesPathSetValue`, followed by
 `SCPreferencesCommitChanges` and `SCPreferencesApplyChanges`. On current macOS,
 the effective resolver is published through the current PrimaryService's
 `State:/Network/Service/<id>/DNS` dictionary. A Global dynamic dictionary alone
-does not enter `scutil --dns`. Global DNS is used only as a compatibility
-fallback when PrimaryService cannot be resolved. Before the first write for
+does not enter `scutil --dns`. With no PrimaryService (sleep, dark wake, no
+network) there is no resolver to take over: the takeover writes nothing, logs
+`event=system_dns_deferred reason=primary_service_missing` once, and resumes
+when a service appears (`result=resumed`). It used to write the persistent
+entry, fail on the dynamic one and roll both back on every brief loss. The
+Global persistent path remains only for a preferences session without a
+dynamic store. Before the first write for
 each active set or primary service, the daemon stores the prior dictionary in a
 binary plist.
 
@@ -498,7 +503,10 @@ The route monitor owns a separate descriptor from the route-lookup socket so
 broadcasts cannot consume lookup replies. It drains a burst into fixed
 route/address/interface bits and never parses or logs destinations, gateways,
 interface addresses, or profile data. `RTM_GET`, misses, multicast membership,
-and other lookup noise are ignored. A failed descriptor is reopened with a
+and other lookup noise are ignored, and so are route messages for cloned
+per-destination host routes (`RTF_WASCLONED`) and neighbour link-layer entries
+(`RTF_LLINFO`): ordinary traffic creates and expires them by the minute, and
+they drove revalidation bursts that discarded the egress measurement. A failed descriptor is reopened with a
 1-to-30-second bounded backoff while the two-second consistency observer
 remains available.
 
@@ -521,6 +529,12 @@ interface must not be reused after the active path changes. Remote-node
 availability remains a profile policy-group responsibility (`fallback`,
 `url-test`, or compatible Mihomo groups); the agent does not reset a manual
 selection or restart the whole runtime for a pure egress failure.
+
+The probe follows the outbound that traffic takes: the GLOBAL selector in
+global mode, the first MATCH rule's target in rule mode, and DIRECT in direct
+mode or when the selection resolves to DIRECT. DIRECT is probed as itself,
+which measures the kernel's own direct path: the interface it binds and the
+route outside the tunnel. REJECT and the other built-ins are not probed.
 
 An independent two-second consistency observer detects later controller, TUN,
 route and Mihomo-DNS drift. In Enhanced mode it immediately disables Fake-IP
@@ -573,10 +587,11 @@ message is logged. Only interface names and aggregate resolver/route counts are
 audited. DNS listener faults add only a fixed category and, for POSIX failures,
 the numeric error code; arbitrary error descriptions are never persisted. DNS
 forwarding retains ten-second observation windows, but healthy
-traffic is aggregated into one-minute summaries. A primary failure/bypass,
-fallback failure, or policy block emits the accumulated counters on the next
-ten-second tick so degraded behavior is not hidden by the lower healthy-log
-rate.
+traffic is aggregated into one-minute summaries, logged at info and so kept
+only in the unified log's memory. A primary failure/bypass, fallback failure,
+or policy block emits the accumulated counters on the next ten-second tick, as
+a warning written to the file, so degraded behavior is not hidden by the lower
+healthy-log rate.
 
 The consistency observer also records a transition-only `resolver_topology`
 event. Global DNS, the current PrimaryService resolver, and every live scoped
@@ -590,8 +605,11 @@ drift detection, repair attempts, and repair outcomes are structured audit
 events. Startup milestones use a monotonic elapsed-millisecond clock: the
 daemon records process, control-service, and initial-runtime readiness, while
 the agent records process and complete managed-network readiness. Mihomo
-stdout/stderr is never persisted verbatim: only line, byte, and
-severity counts are emitted. Normal logs are buffered for up to one second or
+stdout/stderr is never persisted verbatim: a window with warnings or errors is
+written as its line, byte and severity counts plus a bounded, redacted sample
+of those lines, repeated lines collapsed with `repeated=N`; a window of info
+only is not written. Records below notice go only to the unified log (see
+[operations.md](operations.md)). Normal logs are buffered for up to one second or
 64 KiB before writing. Each log file is capped at 100 MiB and retains three
 numbered rotated generations. Fatal signals are also synchronously appended to
 a separate crash log before the operating system receives the signal.
