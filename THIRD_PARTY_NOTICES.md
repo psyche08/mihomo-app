@@ -3,9 +3,10 @@
 ## Mihomo
 
 Mihomo is distributed under the MIT License. MihomoBox bundles upstream
-`v1.19.30` (<https://github.com/MetaCubeX/mihomo>) with one modification adding
-MASQUE CONNECT-UDP, built from
-<https://github.com/psyche08/mihomo/commit/f34d18f74aa2c7408ce68991b63d83512bf7c288>.
+`v1.19.35` (<https://github.com/MetaCubeX/mihomo>) with two modifications, adding
+MASQUE CONNECT-UDP and rebinding after a detached default interface on macOS,
+built from
+<https://github.com/psyche08/mihomo/commit/0dcd114cce0f3d0249cc7d4d574c001d6937932d>.
 The application icon is the upstream
 [`Meta.png`](https://raw.githubusercontent.com/MetaCubeX/mihomo/Meta/Meta.png),
 bundled at SHA-256

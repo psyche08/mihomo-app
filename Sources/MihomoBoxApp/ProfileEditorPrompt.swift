@@ -391,7 +391,7 @@ private final class ProfileNetworkSettingsForm: NSObject, NSTableViewDataSource,
     alert.addButton(withTitle: "Update Draft")
     alert.addButton(withTitle: "Cancel")
     port.stringValue = String(settings.mixedPort)
-    stack.addItems(withTitles: ["mixed", "system", "gvisor"])
+    stack.addItems(withTitles: NetworkProfileSettings.tunStacks)
     stack.selectItem(withTitle: settings.tunStack)
     enabled.state = settings.usesApplicationRules ? .on : .off
     enabled.target = self

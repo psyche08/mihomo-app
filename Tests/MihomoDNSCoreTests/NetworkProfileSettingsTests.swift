@@ -134,6 +134,14 @@ final class NetworkProfileSettingsTests: XCTestCase {
         XCTAssertTrue(try settings.applying(to: saved).contains("stack: gvisor"))
     }
 
+    func testMipsStackIsKeptWhenEditing() throws {
+        let saved = source.replacingOccurrences(of: "stack: system", with: "stack: mips")
+        let settings = try NetworkProfileSettings.read(from: saved)
+        XCTAssertEqual(settings.tunStack, "mips")
+        XCTAssertTrue(try settings.applying(to: saved).contains("stack: mips"))
+        XCTAssertThrowsError(try NetworkProfileSettings(tunStack: "lwip").applying(to: source))
+    }
+
     func testSwitchOffAndOnRetainsSelectionAndRestoresIdenticalRules() throws {
         for mode in [NetworkProfileSettings.ApplicationMode.selectedOnly, .bypassSelected] {
             var settings = NetworkProfileSettings(applicationMode: mode,

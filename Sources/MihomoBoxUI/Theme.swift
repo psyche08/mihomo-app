@@ -455,6 +455,7 @@ public enum DashboardTUNStack: String, CaseIterable, Identifiable, Sendable {
   case mixed = "Mixed"
   case system = "System"
   case gvisor = "gVisor"
+  case mips = "Mips"
 
   public var id: String { rawValue }
 }

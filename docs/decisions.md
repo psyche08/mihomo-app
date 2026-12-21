@@ -161,7 +161,7 @@ routing and selected explicitly rather than labelled as L3 acceleration.
 
 Mihomo implementation references: [process routing rules](https://wiki.metacubex.one/config/rules/)
 and [TUN stacks](https://wiki.metacubex.one/config/inbound/tun/). The shipped
-`v1.19.30` binary (now `v1.19.30-connect-udp.3`, see below), rather than newer
+`v1.19.30` binary (now `v1.19.35-connect-udp.4`, see below), rather than newer
 online documentation alone, validates the generated profile syntax.
 
 
@@ -711,3 +711,36 @@ path-less rules and tools for helpers (m4pro's nehelper could not reach
 `com.apple.neagent.lsproxy`, so LaunchServices resolution found nothing), and
 dropping shared identifiers from the tools (the network helper would lose App
 Proxy entirely).
+
+## 2026-12-21: Mihomo v1.19.35 and rebinding after a detached interface
+
+On m4pro, each time the wired adapter `en11` went away, Mihomo failed new
+connections for 4 to 23 seconds. Five bursts of `listen udp :0: device not
+configured` (ENXIO) appeared in `mihomo.log` between 2026-12-10 and 2026-12-21,
+each starting one to two seconds after the agent logged `network_dns_changed
+interface=en0`, the primary interface moving to Wi-Fi. The longest burst turned
+into `interface not found` for its last five seconds.
+
+With TUN and `auto-detect-interface`, the dialer binds each socket with
+`IP_BOUND_IF` to the index cached for the default interface's name. Two delays
+kept that interface after it was detached: the interface cache holds an entry
+for up to 20 seconds, and an index with no interface behind it answers ENXIO;
+the default interface monitor looks again only after route messages have been
+quiet for a second, and keeps the old interface meanwhile, so once the cache is
+refreshed the name is not found at all. A test that binds a socket to a
+detached index reproduces the exact log line.
+
+Decision: rebase the fork onto upstream `v1.19.35` and add a fourth commit
+(`v1.19.35-connect-udp.4`). When binding answers ENXIO the dialer drops the
+interface cache and binds once more. When the monitor reports a default
+interface that is gone from the interface table, or whose index changed, the
+TUN interface finder reads the system's default route itself, at most once a
+second, logs `default interface <old> is gone, using <new>`, and uses that
+interface until the monitor updates. Rejected: patching the monitor's debounce
+in sing-tun, which would add a second forked dependency.
+
+Since upstream `v1.19.32` a TUN without `stack:` uses the new `mips` stack
+instead of `gvisor`. Both test Macs set `stack: gvisor` in their profiles, so
+their data path does not change. The dashboard shows `Mips` and the profile
+network editor offers it, instead of showing such a profile as Mixed.
+

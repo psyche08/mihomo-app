@@ -367,9 +367,10 @@ profile transaction, including runtime health verification and rollback.
   seed the field, in that order, with `7897` used only for a new listener. The
   Config dashboard displays actual controller ports and uses the mixed listener
   as both protocol endpoints. Missing/disabled ports display **Off**.
-- **TUN stack** supports `mixed`, `system`, and `gvisor`. Mixed uses system TCP
-  and gVisor UDP. Editing the stack does not enable Enhanced TUN or change DNS
-  ownership.
+- **TUN stack** supports `mixed`, `system`, `gvisor`, and `mips`. Mixed uses
+  system TCP and gVisor UDP. A profile without `stack:` gets the core's default,
+  `mips` since Mihomo v1.19.32 (it was `gvisor`). Editing the stack does not
+  enable Enhanced TUN or change DNS ownership.
 - **Per-app VPN routing** is process-based routing inside Mihomo's TUN, not
   Apple's MDM Per-App VPN. Choose application bundles and either proxy only the
   selected apps or bypass them. Bundle-prefix matching includes nested helpers;

@@ -218,8 +218,8 @@ this transition. TUN does not change System Proxy preferences or the App Proxy
 extension's activation state. Profile import/switch, explicit restart, component
 updates, uninstall and failed recovery may still replace the process.
 
-The pinned core's [configuration endpoint](https://github.com/MetaCubeX/mihomo/blob/v1.19.30/hub/route/configs.go)
-and [listener reconciliation](https://github.com/MetaCubeX/mihomo/blob/v1.19.30/listener/listener.go)
+The pinned core's [configuration endpoint](https://github.com/MetaCubeX/mihomo/blob/v1.19.35/hub/route/configs.go)
+and [listener reconciliation](https://github.com/MetaCubeX/mihomo/blob/v1.19.35/listener/listener.go)
 are the contract for this non-forced reload. The native integration test verifies
 PID continuity, existing and new mixed/App Proxy TCP streams, real/Fake-IP DNS
 transitions, routing-mode retention and rejection of malformed configuration

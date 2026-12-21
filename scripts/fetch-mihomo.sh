@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# MihomoBox bundles upstream Mihomo v1.19.30 plus a patch: RFC 9298
-# CONNECT-UDP for the MASQUE h3-l4proxy outbound (`udp-uri`). The patched
-# source is pinned by commit, built with the toolchain and flags of the
-# upstream release, and accepted only if the binary matches the pinned SHA-256.
+# MihomoBox bundles upstream Mihomo v1.19.35 plus patches: RFC 9298
+# CONNECT-UDP for the MASQUE h3-l4proxy outbound (`udp-uri`), and rebinding
+# to the current default interface after the old one is detached on macOS.
+# The patched source is pinned by commit, built with the toolchain and flags
+# of the upstream release, and accepted only if the binary matches the pinned
+# SHA-256.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-UPSTREAM_VERSION="v1.19.30"
-VERSION="$UPSTREAM_VERSION-connect-udp.3"
+UPSTREAM_VERSION="v1.19.35"
+VERSION="$UPSTREAM_VERSION-connect-udp.4"
 SOURCE_REPOSITORY="https://github.com/psyche08/mihomo.git"
-SOURCE_COMMIT="f34d18f74aa2c7408ce68991b63d83512bf7c288"
-SOURCE_TIME="2026-11-27T14:27:30+08:00"
-GO_TOOLCHAIN="go1.26.6"
+SOURCE_COMMIT="0dcd114cce0f3d0249cc7d4d574c001d6937932d"
+SOURCE_TIME="2026-12-21T14:45:58+08:00"
+GO_TOOLCHAIN="go1.26.12"
 if [[ -n "${TARGET_TRIPLE:-}" ]]; then
   TRIPLE="$TARGET_TRIPLE"
 else
@@ -28,13 +30,13 @@ case "$TRIPLE" in
   aarch64-apple-darwin)
     GOARCH_VALUE="arm64"
     GOAMD64_VALUE=""
-    EXPECTED_SHA256="2c71c1223ff1f67999b071969c3e39b97aba705b6bbbec33bec60bba4c641c54"
+    EXPECTED_SHA256="14cf4835869071ad32cea32076233936c6e054b91acf64246c0439504fc91417"
     ;;
   x86_64-apple-darwin)
     # Matches the upstream "amd64-compatible" release asset.
     GOARCH_VALUE="amd64"
     GOAMD64_VALUE="v1"
-    EXPECTED_SHA256="5b39c0030a334f35a01fdc0c566676f11a76582695b7a777cabfa1acd1c75b84"
+    EXPECTED_SHA256="3fe62619aac5895475ab42fbcc4f38e29c9813fa73d5b7a43b4f9be8f677c407"
     ;;
   *)
     echo "unsupported target triple: $TRIPLE" >&2
