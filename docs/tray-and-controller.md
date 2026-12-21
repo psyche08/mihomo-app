@@ -285,6 +285,17 @@ disabled. An automatically downloaded update uses Sparkle's no-UI immediate
 install/relaunch path; the daemon-owned active tunnel does not depend on the App
 process remaining alive.
 
+Config's **TUN Mode Stack** menu offers `Mixed`, `System`, `gVisor` and
+`Mips`. Choosing one rewrites only `stack:` in the active profile's block-style
+`tun:` section (and the stack in the network settings marker, if present), then
+applies the profile through the same path as **Validate & Apply**: the bundled
+core validates it, the daemon's profile transaction applies it with health
+verification and rollback, and the stack survives reloads and restarts. The
+App owns this edit; the controller gateway still cannot express TUN fields. A
+profile the network editor could not edit safely (no block-style `tun:`
+section, duplicated keys, YAML merges) is left unchanged and the error is shown
+on the page.
+
 Config shows DNS as a read-only row: **Global DNS** while Enhanced TUN is on,
 **System DNS** while it is off, with a note that Enhanced TUN points macOS
 Global DNS at MihomoBox's loopback bridge and leaves system DNS untouched when
@@ -370,7 +381,8 @@ profile transaction, including runtime health verification and rollback.
 - **TUN stack** supports `mixed`, `system`, `gvisor`, and `mips`. Mixed uses
   system TCP and gVisor UDP. A profile without `stack:` gets the core's default,
   `mips` since Mihomo v1.19.32 (it was `gvisor`). Editing the stack does not
-  enable Enhanced TUN or change DNS ownership.
+  enable Enhanced TUN or change DNS ownership. The Config page's **TUN Mode
+  Stack** menu changes the same line of the active profile.
 - **Per-app VPN routing** is process-based routing inside Mihomo's TUN, not
   Apple's MDM Per-App VPN. Choose application bundles and either proxy only the
   selected apps or bypass them. Bundle-prefix matching includes nested helpers;

@@ -198,6 +198,35 @@ final class DashboardStoreIPCTests: XCTestCase {
     XCTAssertTrue(gateway.calls.isEmpty)
   }
 
+  func testTUNStackIsSavedThroughTheAppOwnedProfileNotTheController() async throws {
+    let gateway = FakeDashboardGateway()
+    let store = DashboardStore(gateway: gateway)
+    XCTAssertFalse(store.tunStackEditable)
+    await store.setTUNStack(.mips)
+    XCTAssertTrue(gateway.calls.isEmpty)
+
+    let settings = FakeDashboardProfileSettings()
+    store.configureProfileSettings(settings)
+    XCTAssertTrue(store.tunStackEditable)
+
+    await store.setTUNStack(store.configuration.tunStack)
+    XCTAssertEqual(settings.stacks, [])
+
+    await store.setTUNStack(.mips)
+    XCTAssertEqual(settings.stacks, ["mips"])
+    XCTAssertNil(store.actionError)
+    XCTAssertNil(store.configAction)
+    XCTAssertTrue(gateway.calls.contains("fetchSnapshot"))
+    XCTAssertFalse(gateway.calls.contains { $0.hasPrefix("patchConfig") })
+
+    settings.failure = NSError(
+      domain: "test", code: 1,
+      userInfo: [NSLocalizedDescriptionKey: "Choose a supported TUN stack"])
+    await store.setTUNStack(.gvisor)
+    XCTAssertEqual(settings.stacks, ["mips", "gvisor"])
+    XCTAssertEqual(store.actionError, "Action failed: Choose a supported TUN stack")
+  }
+
   private func eventually(
     timeout: TimeInterval = 2,
     condition: @MainActor () -> Bool
@@ -232,6 +261,17 @@ private final class FakeDashboardUpdatePreference: DashboardUpdatePreference {
   func setAutomaticUpdatesEnabled(_ enabled: Bool) {
     setValues.append(enabled)
     automaticUpdatesEnabled = enabled
+  }
+}
+
+@MainActor
+private final class FakeDashboardProfileSettings: DashboardProfileSettings {
+  private(set) var stacks: [String] = []
+  var failure: Error?
+
+  func setTUNStack(_ stack: String) async throws {
+    stacks.append(stack)
+    if let failure { throw failure }
   }
 }
 

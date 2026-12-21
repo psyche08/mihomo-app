@@ -187,6 +187,45 @@ public struct NetworkProfileSettings: Codable, Equatable, Sendable {
         return lines.joined(separator: "\n")
     }
 
+    /// Changes only `stack:` in the block-style `tun:` section, and the stack
+    /// recorded in the settings marker if there is one. Every other line stays
+    /// as it was, unlike `applying(to:)`, which also rewrites the listener
+    /// ports and the managed application rules.
+    public static func applyingTUNStack(_ stack: String, to source: String) throws -> String {
+        guard tunStacks.contains(stack) else {
+            throw InvalidSettings("Choose a supported TUN stack: mixed, system, gvisor or mips.")
+        }
+        var lines = split(source)
+        try validateEditableKeys(lines)
+        guard let tun = try section(lines, key: "tun") else {
+            throw InvalidSettings("A block-style tun: section is required.")
+        }
+        let stackIndices = tun.filter { lines[$0].hasPrefix("  stack:") }
+        guard stackIndices.count <= 1 else { throw InvalidSettings("Duplicate TUN stack.") }
+        if let index = stackIndices.first {
+            let value = lines[index].dropFirst("  stack:".count)
+            let comment = value.range(of: " #").map { String(value[$0.lowerBound...]) } ?? ""
+            lines[index] = "  stack: \(stack)" + comment
+        } else {
+            lines.insert("  stack: \(stack)", at: tun.lowerBound + 1)
+        }
+        let markers = lines.indices.filter { lines[$0].hasPrefix(metadata) }
+        guard markers.count <= 1 else {
+            throw InvalidSettings("Duplicate MihomoBox network settings marker.")
+        }
+        if let index = markers.first {
+            guard let data = String(lines[index].dropFirst(metadata.count)).data(using: .utf8),
+                  var recorded = try? JSONDecoder().decode(Self.self, from: data) else {
+                throw InvalidSettings("Invalid MihomoBox network settings marker.")
+            }
+            recorded.tunStack = stack
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            lines[index] = metadata + String(decoding: try encoder.encode(recorded), as: UTF8.self)
+        }
+        return lines.joined(separator: "\n")
+    }
+
     private static func escapeRegex(_ value: String) -> String {
         value.reduce(into: "") { result, character in
             if "\\.+*?()|[]{}^$".contains(character) { result.append("\\") }

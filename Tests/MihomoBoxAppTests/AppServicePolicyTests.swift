@@ -881,6 +881,39 @@ final class AppServicePolicyTests: XCTestCase {
     XCTAssertEqual(state.activeProfile, "current.yaml")
   }
 
+  func testTUNStackChangeRewritesOnlyTheActiveProfilesStack() async throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("mihomobox-profile-stack-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let profiles = root.appendingPathComponent("profiles")
+    try FileManager.default.createDirectory(at: profiles, withIntermediateDirectories: true)
+    let original = "mode: rule\ntun:\n  enable: true\n  stack: gvisor\n  auto-route: true\nrules:\n  - MATCH,DIRECT\n"
+    try Data(original.utf8).write(to: profiles.appendingPathComponent("current.yaml"))
+    try Data("other: 1\n".utf8).write(to: profiles.appendingPathComponent("other.yaml"))
+
+    let validator = root.appendingPathComponent("mihomo-validator")
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: validator)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: validator.path)
+    let coordinator = ProfileCoordinator(control: TrayControlClient(), root: root, mihomoURL: validator)
+
+    do {
+      _ = try await coordinator.setTUNStack("mips", daemonInstalled: false)
+      XCTFail("without an active profile there is nothing to change")
+    } catch {
+      XCTAssertEqual(error as? ProfileCoordinatorError, .noActiveProfile)
+    }
+
+    try Data("current.yaml\n".utf8).write(to: root.appendingPathComponent("active-profile"))
+    _ = try await coordinator.setTUNStack("mips", daemonInstalled: false)
+    XCTAssertEqual(
+      try String(contentsOf: profiles.appendingPathComponent("current.yaml"), encoding: .utf8),
+      original.replacingOccurrences(of: "stack: gvisor", with: "stack: mips")
+    )
+    XCTAssertEqual(try String(contentsOf: profiles.appendingPathComponent("other.yaml"), encoding: .utf8), "other: 1\n")
+    let state = await coordinator.localState()
+    XCTAssertEqual(state.activeProfile, "current.yaml")
+  }
+
   func testRejectedEditLeavesOfflineProfileBytesUnchanged() async throws {
     let root = FileManager.default.temporaryDirectory
       .appendingPathComponent("mihomobox-profile-edit-reject-\(UUID().uuidString)")

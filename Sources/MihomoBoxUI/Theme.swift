@@ -458,6 +458,9 @@ public enum DashboardTUNStack: String, CaseIterable, Identifiable, Sendable {
   case mips = "Mips"
 
   public var id: String { rawValue }
+
+  /// The value written to a profile's `tun.stack`.
+  public var profileValue: String { rawValue.lowercased() }
 }
 
 public enum DashboardPortKind: String, CaseIterable, Identifiable, Sendable {
