@@ -139,8 +139,8 @@ public enum RuntimeReloadRequestStore {
 public enum HealthSnapshotStore {
     /// How old a published reading may be before a reader ignores it.
     ///
-    /// The observer republishes every two seconds, so anything much older means
-    /// it is not running — in which case its last reading describes a runtime
+    /// The observer confirms its reading every two seconds, so anything much
+    /// older means it is not running — in which case its last reading describes a runtime
     /// that may no longer exist and must not be served as current.
     public static let freshnessInterval: TimeInterval = 6
 
@@ -152,6 +152,9 @@ public enum HealthSnapshotStore {
     }
 
     /// Writes atomically so a reader never sees a partial record.
+    ///
+    /// The file's modification time is the time the reading was last
+    /// confirmed, and starts at the capture time.
     public static func publish(_ snapshot: HealthSnapshot, to path: String) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -160,9 +163,26 @@ public enum HealthSnapshotStore {
         let url = URL(fileURLWithPath: path)
         try? data.write(to: url, options: [.atomic])
         try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600],
+            [.posixPermissions: 0o600, .modificationDate: snapshot.capturedAt],
             ofItemAtPath: path
         )
+    }
+
+    /// Marks the published reading as still current without rewriting it.
+    ///
+    /// The observer used to rewrite the whole file every two seconds even when
+    /// nothing in it had changed. Each atomic write is a new file and a rename,
+    /// and together they dirtied over 2 GB a day, past the limit macOS reports
+    /// as excessive disk writes. An unchanged reading now only has its
+    /// modification time moved forward, which writes no file data.
+    ///
+    /// Returns false when there is no file to confirm, so the caller publishes.
+    @discardableResult
+    public static func confirm(at path: String, now: Date = Date()) -> Bool {
+        (try? FileManager.default.setAttributes(
+            [.modificationDate: now],
+            ofItemAtPath: path
+        )) != nil
     }
 
     /// Returns the published reading when one exists and is recent enough.
@@ -183,7 +203,11 @@ public enum HealthSnapshotStore {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let snapshot = try? decoder.decode(HealthSnapshot.self, from: data) else { return nil }
-        let age = now.timeIntervalSince(snapshot.capturedAt)
+        // Freshness is the last confirmation, which an unchanged reading
+        // carries only in the file's modification time.
+        let confirmedAt = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate]
+            as? Date ?? snapshot.capturedAt
+        let age = now.timeIntervalSince(confirmedAt)
         // A reading from the future is a clock change, not a fresh reading.
         guard age >= 0, age <= freshness else { return nil }
         return snapshot

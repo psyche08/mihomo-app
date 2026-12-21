@@ -60,7 +60,7 @@ public final class ProxyService {
     }
 
     public func start() throws {
-        ServiceLog.info("event=service_starting")
+        ServiceLog.notice("event=service_starting")
         try configuration.validate()
         safetyState.setRuntimeReady(!configuration.manageSystemDNS)
         if configuration.manageSystemDNS {
@@ -145,7 +145,7 @@ public final class ProxyService {
         }
 
         let snapshot = networkState.snapshot()
-        ServiceLog.info(
+        ServiceLog.notice(
             "event=service_started original_dns_count=\(snapshot.servers.count)"
         )
     }
@@ -213,9 +213,9 @@ public final class ProxyService {
         powerObserver = nil
         consistencyController?.stopAndRestore()
         consistencyController = nil
-        ServiceLog.info("event=resident_runtime_transition phase=quiesced elapsed_ms=\(clock.elapsedMilliseconds())")
+        ServiceLog.notice("event=resident_runtime_transition phase=quiesced elapsed_ms=\(clock.elapsedMilliseconds())")
         try ownedTUN?.suspend()
-        ServiceLog.info("event=resident_runtime_transition phase=routes_withdrawn elapsed_ms=\(clock.elapsedMilliseconds())")
+        ServiceLog.notice("event=resident_runtime_transition phase=routes_withdrawn elapsed_ms=\(clock.elapsedMilliseconds())")
         guard try Self.isSystemDNSRestored(configuration: configuration) else {
             throw NSError(domain: "MihomoResidentRuntime", code: 4)
         }
@@ -247,13 +247,13 @@ public final class ProxyService {
             try listeners.start()
         }
         try MihomoRuntimeInspector.reloadResidentMihomo(configuration: next)
-        ServiceLog.info("event=resident_runtime_transition phase=applied elapsed_ms=\(clock.elapsedMilliseconds())")
+        ServiceLog.notice("event=resident_runtime_transition phase=applied elapsed_ms=\(clock.elapsedMilliseconds())")
         MihomoRuntimeInspector.flushMihomoDNSCaches(configuration: next)
-        ServiceLog.info("event=resident_runtime_transition phase=core_cache_flushed elapsed_ms=\(clock.elapsedMilliseconds())")
+        ServiceLog.notice("event=resident_runtime_transition phase=core_cache_flushed elapsed_ms=\(clock.elapsedMilliseconds())")
         DNSCacheMaintenance.flushSystemCaches()
-        ServiceLog.info("event=resident_runtime_transition phase=system_cache_flushed elapsed_ms=\(clock.elapsedMilliseconds())")
+        ServiceLog.notice("event=resident_runtime_transition phase=system_cache_flushed elapsed_ms=\(clock.elapsedMilliseconds())")
         startConsistencyObservation()
-        ServiceLog.info("event=resident_runtime_transition phase=observed elapsed_ms=\(clock.elapsedMilliseconds())")
+        ServiceLog.notice("event=resident_runtime_transition phase=observed elapsed_ms=\(clock.elapsedMilliseconds())")
     }
 
     public static func restoreSystemDNS(configuration: ProxyConfiguration) throws {
@@ -312,7 +312,7 @@ public final class ProxyService {
                 userInfo: [NSLocalizedDescriptionKey: "managed Mihomo reload is unavailable"]
             )
         }
-        ServiceLog.info("event=runtime_reload phase=started generation=changed")
+        ServiceLog.notice("event=runtime_reload phase=started generation=changed")
         if let consistencyController {
             consistencyController.beginRuntimeReload(generation: generation)
         } else {
@@ -323,7 +323,7 @@ public final class ProxyService {
         do {
             try mihomoSupervisor.restartForProfileReload()
             consistencyController?.finishRuntimeReload()
-            ServiceLog.info("event=runtime_reload phase=child_started generation=changed")
+            ServiceLog.notice("event=runtime_reload phase=child_started generation=changed")
         } catch {
             ServiceLog.error("event=runtime_reload result=failed reason=child_restart")
             throw error
@@ -338,7 +338,7 @@ public final class ProxyService {
         }
         stopped = true
         defer { stopLock.unlock() }
-        ServiceLog.info("event=service_stop_started")
+        ServiceLog.notice("event=service_stop_started")
 
         safetyState.setRuntimeReady(false)
         MihomoRuntimeInspector.flushMihomoDNSCaches(configuration: configuration)
@@ -368,6 +368,6 @@ public final class ProxyService {
         do { try ownedTUN?.deactivate() }
         catch { ServiceLog.error("event=owned_tun_cleanup result=failed") }
         try? group.syncShutdownGracefully()
-        ServiceLog.info("event=service_stopped")
+        ServiceLog.notice("event=service_stopped")
     }
 }

@@ -107,7 +107,7 @@ actor ComponentSynchronizer {
         // An older daemon cannot safely self-upgrade across control semantics.
         // The tray exposes an explicit verified Install / Repair path; never
         // retry component.update with a downgraded request envelope.
-        AppLog.info(
+        AppLog.warning(
           "event=component_sync result=repair_required reason=legacy_protocol")
         await self.clearTask()
       } catch {
@@ -129,7 +129,7 @@ actor ComponentSynchronizer {
         try await synchronizeWhileHoldingGate()
       })
     else {
-      AppLog.info("event=component_sync result=deferred_busy")
+      AppLog.notice("event=component_sync result=deferred_busy")
       scheduleDeferredRetry()
       return false
     }
@@ -149,7 +149,7 @@ actor ComponentSynchronizer {
           await self.clearTask()
         }
       } catch let error as ControlError where error.isLegacyDaemonProtocol {
-        AppLog.info(
+        AppLog.warning(
           "event=component_sync result=repair_required reason=legacy_protocol")
         await self.clearTask()
       } catch {
@@ -241,7 +241,7 @@ actor ComponentSynchronizer {
       }
       guard healthy else { throw ControlError.connectionFailed }
     }
-    AppLog.info("event=component_sync result=success")
+    AppLog.notice("event=component_sync result=success")
   }
 
   private static func maximumSize(for component: ManagedComponent) -> Int {

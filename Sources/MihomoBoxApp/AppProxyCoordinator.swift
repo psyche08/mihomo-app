@@ -11,7 +11,8 @@ import MihomoControl
 /// remain typed XPC actions handled by the root daemon.
 @MainActor
 final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurrency OSSystemExtensionRequestDelegate {
-    private let extensionID = "dev.linsheng.mihomo-app.app-proxy"
+    nonisolated private static let extensionIdentifier = "dev.linsheng.mihomo-app.app-proxy"
+    private let extensionID = AppProxyCoordinator.extensionIdentifier
     private var activation: CheckedContinuation<Void, Error>?
     private var busy = false
     private let crossProcess = AppProxyMutationLock()
@@ -70,6 +71,7 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
     init(maintenance enabled: Bool) {
         usesHeadlessActivation = enabled
         super.init()
+        _ = Self.signingCheck // Start the one signing check now, off the main thread.
         preferencesObserver = NotificationCenter.default.addObserver(forName: .NEVPNConfigurationChange, object: nil,
             queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.preferencesChanged() }
@@ -153,9 +155,29 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
         }
     }
 
-    private var available: Bool {
-        guard Bundle.main.bundleURL.pathExtension == "app", FileManager.default.fileExists(atPath:
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Library/SystemExtensions/\(extensionID).systemextension").path) else { return false }
+    /// Whether this signed App may run the bundled App Proxy extension.
+    ///
+    /// The answer depends only on the App's own bundle and signature, which do
+    /// not change while it runs. It used to be recomputed on the main thread
+    /// for every tray refresh, and Security's code-signing calls there raised
+    /// about three thousand main-thread runtime faults a day and blocked the
+    /// thread whenever the trust cache had to be refilled. It is now computed
+    /// once, off the main thread.
+    private var available: Bool { signedForAppProxy == true }
+    private var signedForAppProxy: Bool?
+    private static let signingCheck = Task.detached(priority: .utility) {
+        AppProxyCoordinator.bundleIsSignedForAppProxy()
+    }
+    /// Resolves `available`. Call before the first `!busy` check of an entry
+    /// point: only the first call can suspend.
+    private func loadAvailability() async {
+        guard signedForAppProxy == nil else { return }
+        signedForAppProxy = await Self.signingCheck.value
+    }
+    nonisolated private static func bundleIsSignedForAppProxy() -> Bool {
+        let bundle = Bundle.main.bundleURL
+        guard bundle.pathExtension == "app", FileManager.default.fileExists(atPath:
+            bundle.appendingPathComponent("Contents/Library/SystemExtensions/\(extensionIdentifier).systemextension").path) else { return false }
         var code: SecCode?; var staticCode: SecStaticCode?; var info: CFDictionary?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
               SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
@@ -166,10 +188,17 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
               let capabilities = entitlements["com.apple.developer.networking.networkextension"] as? [String] else { return false }
         return capabilities.contains("app-proxy-provider-systemextension") || capabilities.contains("app-proxy-provider")
     }
+    /// Whether the App Proxy service can exist in this build at all, for callers
+    /// that would otherwise poll the daemon for its settings.
+    func isAvailable() async -> Bool {
+        await loadAvailability()
+        return available
+    }
     private func failure(_ message: String) -> NSError {
         NSError(domain: "MihomoBox.AppProxy", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
     func status(settings: AppProxySettings) async throws -> AppProxyExtensionStatus {
+        await loadAvailability()
         // Policy reads remain serialized with publication; renewal is independent.
         try await waitUntilIdle()
         defer { crossProcess?.unlock() }
@@ -232,6 +261,7 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
 
     /// Which verified process owns each provider connection to a Mihomo listener.
     func flowOwners() async -> AppProxyFlowOwners? {
+        await loadAvailability()
         guard !busy, available, crossProcess?.tryLock() ?? true else { return nil }
         defer { crossProcess?.unlock() }
         busy = true; defer { busy = false }
@@ -291,6 +321,7 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
         }
     }
     func setEnabled(_ enabled: Bool, settings: AppProxySettings) async throws {
+        await loadAvailability()
         if usesHeadlessActivation {
             try await waitUntilIdle()
             busy = true
@@ -325,6 +356,7 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
     /// `interactive` is the operator's consent to the scanned code and scopes (the confirmation
     /// sheet or `mihomoboxctl app-proxy enable --approve`); otherwise only prior approvals apply.
     func setApplicationEnabled(_ id: String, enabled: Bool, settings: AppProxySettings, interactive: Bool) async throws {
+        await loadAvailability()
         try await waitUntilIdle()
         defer { crossProcess?.unlock() }
         guard available, settings.applications.contains(where: { $0.id == id }) else {
@@ -414,10 +446,28 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
     private func syncProcessRoutes(_ routes: AppProxyProcessRoutes?) async {
         let routes = routes ?? AppProxyProcessRoutes()
         guard routes != lastProcessRoutes else { return }
-        do {
-            try await ControlGateway().setAppProxyProcesses(routes)
-            lastProcessRoutes = routes
-        } catch { AppLog.error("event=app_proxy_process_routes result=failed") }
+        // The daemon refuses a mutation while another one holds its lock, such
+        // as a TUN switch. That clears in seconds; waiting for the next
+        // maintenance pass left the rules stale for three minutes.
+        let gateway = ControlGateway()
+        for attempt in 1...Self.processRouteAttempts {
+            do {
+                try await gateway.setAppProxyProcesses(routes)
+                lastProcessRoutes = routes
+                return
+            } catch let error as ControlError where Self.isBusyRejection(error) && attempt < Self.processRouteAttempts {
+                AppLog.warning("event=app_proxy_process_routes result=retry reason=daemon_busy attempt=\(attempt)")
+                try? await Task.sleep(for: .seconds(2))
+            } catch {
+                AppLog.error("event=app_proxy_process_routes result=failed")
+                return
+            }
+        }
+    }
+    private static let processRouteAttempts = 3
+    nonisolated static func isBusyRejection(_ error: ControlError) -> Bool {
+        guard case let .rejected(message) = error else { return false }
+        return message.contains("mutation is running") || message.contains("awaiting daemon validation")
     }
 
     private func install(settings: AppProxySettings, policy: AppProxyPolicy, rules: [NEAppRule]) async throws {
@@ -544,6 +594,7 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
         }
     }
     private func maintainIdentities() async {
+        await loadAvailability()
         guard !busy, available, crossProcess?.tryLock() ?? true else { return }
         var holdsLock = true
         defer { if holdsLock { crossProcess?.unlock() } }
@@ -571,7 +622,7 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
             let upgrading = await providerNeedsUpgrade(manager)
             if upgrading, let manager {
                 extensionUpgradeAttempted = bundledExtensionVersion
-                AppLog.info("event=app_proxy_extension_upgrade phase=started bundled=\(bundledExtensionVersion ?? "unknown")")
+                AppLog.notice("event=app_proxy_extension_upgrade phase=started bundled=\(bundledExtensionVersion ?? "unknown")")
                 try await disable(manager)
             }
             if usesHeadlessActivation,
@@ -582,7 +633,7 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
             } else {
                 try await reconcile(settings: settings, existing: manager, interactiveID: nil)
             }
-            if upgrading { AppLog.info("event=app_proxy_extension_upgrade result=success") }
+            if upgrading { AppLog.notice("event=app_proxy_extension_upgrade result=success") }
         } catch {
             identityIssue = "maintenance:" + Self.issueCode(error)
             AppLog.error("event=app_proxy_policy_failure phase=maintenance issue=\(Self.issueCode(error))")
@@ -649,7 +700,7 @@ final class AppProxyCoordinator: NSObject, DashboardAppProxyService, @preconcurr
     }
     static func requireConfigurationBudget(_ raw: [String: Any], rules: [NEAppRule]) throws {
         let bytes = configurationSize(raw, rules: rules)
-        AppLog.info("event=app_proxy_configuration_size bytes=\(bytes) budget=\(configurationBudget) rules=\(rules.count) tools=\(rules.reduce(0) { $0 + ($1.matchTools?.count ?? 0) })")
+        AppLog.notice("event=app_proxy_configuration_size bytes=\(bytes) budget=\(configurationBudget) rules=\(rules.count) tools=\(rules.reduce(0) { $0 + ($1.matchTools?.count ?? 0) })")
         guard bytes <= configurationBudget else { throw AppProxyIdentityFailure.capacity }
     }
     static func issueCode(_ error: Error) -> String {

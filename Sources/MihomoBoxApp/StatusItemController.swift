@@ -241,7 +241,10 @@ final class StatusItemController: NSObject, NSMenuDelegate, ApplicationStatusIte
     toolsMenu.addItem(uninstall)
     toolsMenu.addItem(.separator())
     toolsMenu.addItem(item("Open Diagnostic Logs…", action: #selector(openDiagnosticLogs)))
-    let checkForUpdates = item("Check for Updates…", action: #selector(checkForUpdates))
+    let checkForUpdates = item(
+      TrayUpdateAvailabilityPolicy.title(disabledForDevelopment: service.updatesDisabledForDevelopment),
+      action: #selector(checkForUpdates)
+    )
     checkForUpdates.isEnabled = TrayUpdateAvailabilityPolicy.isEnabled(
       canCheckForUpdates: service.canCheckForUpdates
     )

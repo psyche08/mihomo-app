@@ -67,7 +67,7 @@ final class ProfileBroker: @unchecked Sendable {
                     in: root.appendingPathComponent("profiles", isDirectory: true),
                     activeProfile: try? activeProfileName()
                 )
-                ServiceLog.info("event=profile_delete result=success")
+                ServiceLog.notice("event=profile_delete result=success")
                 return try listUnlocked()
             default:
                 throw profileError("operation is not a profile operation")
@@ -213,7 +213,7 @@ final class ProfileBroker: @unchecked Sendable {
                     try validateMihomo(path: configured)
                     try replace(configured, runtimeProfile, permissions: 0o600)
                 }
-                ServiceLog.info(
+                ServiceLog.notice(
                     "event=legacy_dns_migration result=success " +
                     "configuration=\(configurationChanged) profile=\(profileChanged)"
                 )
@@ -286,7 +286,7 @@ final class ProfileBroker: @unchecked Sendable {
                 defer { try? FileManager.default.removeItem(at: configured.deletingLastPathComponent()) }
                 try validateMihomo(path: configured)
                 try replace(configured, runtimeProfile, permissions: 0o600)
-                ServiceLog.info(
+                ServiceLog.notice(
                     "event=app_proxy_overlay result=restored applications=\(missing.joined(separator: ","))"
                 )
             } catch {
@@ -370,7 +370,7 @@ final class ProfileBroker: @unchecked Sendable {
                     try validateMihomo(path: configured)
                     try replace(configured, runtimeProfile, permissions: 0o600)
                 }
-                ServiceLog.info(
+                ServiceLog.notice(
                     "event=tun_transition phase=prepared elapsed_ms=\(clock.elapsedMilliseconds())"
                 )
                 runtimeTransitionRequested = true
@@ -380,7 +380,7 @@ final class ProfileBroker: @unchecked Sendable {
                     try agent.start()
                 }
                 try validateStartedRuntime()
-                ServiceLog.info("event=tun_transition phase=ready elapsed_ms=\(clock.elapsedMilliseconds())")
+                ServiceLog.notice("event=tun_transition phase=ready elapsed_ms=\(clock.elapsedMilliseconds())")
             } catch {
                 let transitionError = error
                 if runtimeTransitionRequested, !agent.stopAndRestoreVerified() {

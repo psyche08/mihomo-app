@@ -18,6 +18,13 @@ final class SparkleUpdateController: NSObject, DashboardUpdatePreference, SPUUpd
   }
 
   var isAvailable: Bool { Self.validConfiguration(in: bundle) }
+  /// A development build is signed for local use and must not replace itself
+  /// with a release. Its menu says so, rather than showing a dimmed
+  /// "Check for Updates…" that gives no reason.
+  var disabledForDevelopment: Bool { Self.developmentUpdatesDisabled(in: bundle) }
+  nonisolated static func developmentUpdatesDisabled(in bundle: Bundle) -> Bool {
+    bundle.infoDictionary?["MihomoBoxDevelopmentUpdatesDisabled"] as? Bool == true
+  }
   var automaticUpdatesAvailable: Bool { isAvailable }
   var automaticUpdatesEnabled: Bool {
     guard isAvailable else { return false }
@@ -33,7 +40,10 @@ final class SparkleUpdateController: NSObject, DashboardUpdatePreference, SPUUpd
 
   func start() {
     guard controller == nil, isAvailable else {
-      if !isAvailable { AppLog.info("event=app_update result=disabled_configuration") }
+      if !isAvailable {
+        let reason = disabledForDevelopment ? "development_build" : "configuration"
+        AppLog.notice("event=app_update result=disabled reason=\(reason)")
+      }
       return
     }
     controller = SPUStandardUpdaterController(
@@ -41,7 +51,7 @@ final class SparkleUpdateController: NSObject, DashboardUpdatePreference, SPUUpd
       updaterDelegate: self,
       userDriverDelegate: nil
     )
-    AppLog.info("event=app_update phase=started")
+    AppLog.notice("event=app_update phase=started")
   }
 
   func stop() {
@@ -70,7 +80,7 @@ final class SparkleUpdateController: NSObject, DashboardUpdatePreference, SPUUpd
       updater.automaticallyDownloadsUpdates = false
       updater.automaticallyChecksForUpdates = false
     }
-    AppLog.info("event=app_update preference=automatic enabled=\(enabled)")
+    AppLog.notice("event=app_update preference=automatic enabled=\(enabled)")
   }
 
   /// Sparkle normally leaves an automatically downloaded update pending until
@@ -85,7 +95,7 @@ final class SparkleUpdateController: NSObject, DashboardUpdatePreference, SPUUpd
     immediateInstallationBlock: @escaping () -> Void
   ) -> Bool {
     guard automaticUpdatesEnabled else { return false }
-    AppLog.info("event=app_update phase=installing_background")
+    AppLog.notice("event=app_update phase=installing_background")
     immediateInstallationBlock()
     return true
   }

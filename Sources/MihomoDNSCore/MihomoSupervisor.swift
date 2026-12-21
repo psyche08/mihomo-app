@@ -99,10 +99,10 @@ public final class MihomoSupervisor: @unchecked Sendable {
         lock.unlock()
 
         if let active, active.isRunning {
-            ServiceLog.info("event=mihomo_recovery_requested action=restart pid=\(active.processIdentifier)")
+            ServiceLog.warning("event=mihomo_recovery_requested action=restart pid=\(active.processIdentifier)")
             active.terminate()
         } else if !restartPending {
-            ServiceLog.info("event=mihomo_recovery_requested action=start")
+            ServiceLog.warning("event=mihomo_recovery_requested action=start")
             scheduleRestart(
                 delayMilliseconds: configuration.restartDelayMilliseconds,
                 failures: failures
@@ -114,10 +114,10 @@ public final class MihomoSupervisor: @unchecked Sendable {
     /// stay alive. The normal start path still validates the executable,
     /// clears any orphan recorded by the PID file, and resets crash backoff.
     public func restartForProfileReload() throws {
-        ServiceLog.info("event=mihomo_profile_reload phase=restart_started")
+        ServiceLog.notice("event=mihomo_profile_reload phase=restart_started")
         stop()
         try start()
-        ServiceLog.info("event=mihomo_profile_reload phase=process_started")
+        ServiceLog.notice("event=mihomo_profile_reload phase=process_started")
     }
 
     private func launch() throws {
@@ -188,7 +188,7 @@ public final class MihomoSupervisor: @unchecked Sendable {
         startedAt = Date()
         lock.unlock()
         try writePID(child.processIdentifier)
-        ServiceLog.info("event=mihomo_started pid=\(child.processIdentifier)")
+        ServiceLog.notice("event=mihomo_started pid=\(child.processIdentifier)")
         if !child.isRunning {
             processTerminated(
                 pid: child.processIdentifier,
@@ -264,7 +264,7 @@ public final class MihomoSupervisor: @unchecked Sendable {
         }
         restartWorkItem = item
         lock.unlock()
-        ServiceLog.info(
+        ServiceLog.warning(
             "event=mihomo_restart_scheduled delay_ms=\(delayMilliseconds) failures=\(failures)"
         )
         restartQueue.asyncAfter(
@@ -308,7 +308,7 @@ public final class MihomoSupervisor: @unchecked Sendable {
             kill(pid, SIGKILL)
         }
         try? FileManager.default.removeItem(atPath: configuration.pidPath)
-        ServiceLog.info("event=mihomo_stale_process_removed pid=\(pid)")
+        ServiceLog.warning("event=mihomo_stale_process_removed pid=\(pid)")
     }
 
     private func writePID(_ pid: Int32) throws {

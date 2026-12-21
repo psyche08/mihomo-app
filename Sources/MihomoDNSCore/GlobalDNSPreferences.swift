@@ -141,7 +141,11 @@ public final class GlobalDNSPreferences: @unchecked Sendable {
         defer { lock.unlock() }
         let preferences = try createLockedPreferences()
         defer { SCPreferencesUnlock(preferences) }
-        let dynamic = preferencesID == nil ? try? dynamicDNSContext() : nil
+        // Resolve the primary service before changing anything. Without one
+        // (sleep, dark wake, no network) the dynamic step below cannot succeed,
+        // and the persistent write that used to precede it was then rolled
+        // back — a write and a restore on every brief network loss.
+        let dynamic = try (preferencesID == nil ? Optional(dynamicDNSContext()) : nil)
         let path = try currentManagedDNSPath(preferences, dynamicServiceID: dynamic?.serviceID)
         let current = SCPreferencesPathGetValue(preferences, path as CFString) as? [String: Any]
         var backup = try loadBackup()
@@ -197,9 +201,9 @@ public final class GlobalDNSPreferences: @unchecked Sendable {
         let dynamicChanged = try applyDynamicState(dynamic)
         let scope = dynamic == nil && primaryServiceIDOverride == nil ? "global_fallback" : "primary_service"
         if persistentChanged {
-            ServiceLog.info("event=system_dns_applied scope=\(scope) server_count=\(servers.count)")
+            ServiceLog.notice("event=system_dns_applied scope=\(scope) server_count=\(servers.count)")
         } else if dynamicChanged || staleDynamicChanged {
-            ServiceLog.info("event=system_dns_reapplied scope=\(scope) server_count=\(servers.count)")
+            ServiceLog.notice("event=system_dns_reapplied scope=\(scope) server_count=\(servers.count)")
         }
     }
 
@@ -246,6 +250,21 @@ public final class GlobalDNSPreferences: @unchecked Sendable {
 
     public func isEffective() -> Bool {
         effectiveServers() == servers
+    }
+
+    /// Whether macOS has a primary network service whose DNS can be taken
+    /// over. False while asleep, in dark wake, or with no network at all.
+    public func hasPrimaryService() -> Bool {
+        guard preferencesID == nil else { return true }
+        do {
+            _ = try dynamicDNSContext()
+            return true
+        } catch GlobalDNSPreferencesError.primaryServiceMissing {
+            return false
+        } catch {
+            // Any other failure belongs to apply, which reports it.
+            return true
+        }
     }
 
     /// Returns a log-safe view of macOS resolver topology. It deliberately
@@ -341,7 +360,7 @@ public final class GlobalDNSPreferences: @unchecked Sendable {
                 try commitAndApply(preferences)
             }
             if try removeManagedDynamicState() { changed = true }
-            ServiceLog.info("event=system_dns_restored changed=\(changed) reason=no_backup")
+            ServiceLog.notice("event=system_dns_restored changed=\(changed) reason=no_backup")
             return
         }
         let backup = try loadBackup(required: true)
@@ -358,7 +377,7 @@ public final class GlobalDNSPreferences: @unchecked Sendable {
             }
             let current = SCPreferencesPathGetValue(preferences, path as CFString) as? [String: Any]
             guard ManagedDNSDictionaryCleanup.matchingServers(restorationServerSets, in: current) != nil else {
-                ServiceLog.info("event=system_dns_restore_skipped reason=externally_changed")
+                ServiceLog.notice("event=system_dns_restore_skipped reason=externally_changed")
                 continue
             }
             if existed {
@@ -385,7 +404,7 @@ public final class GlobalDNSPreferences: @unchecked Sendable {
         )
         if try removeManagedDynamicState(excluding: backedDynamicKeys) { changed = true }
         try FileManager.default.removeItem(atPath: backupPath)
-        ServiceLog.info("event=system_dns_restored changed=\(changed)")
+        ServiceLog.notice("event=system_dns_restored changed=\(changed)")
     }
 
     private func createLockedPreferences() throws -> SCPreferences {

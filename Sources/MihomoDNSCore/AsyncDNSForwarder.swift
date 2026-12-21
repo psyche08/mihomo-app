@@ -271,7 +271,10 @@ private final class AsyncDNSMetrics: @unchecked Sendable {
         fallbackBlockedCount = 0
         ticksSinceFlush = 0
         lock.unlock()
-        ServiceLog.info(
+        // A healthy minute is an access record and stays in memory; a window
+        // with failures is written as soon as it ends.
+        ServiceLog.log(
+            snapshot.requiresPromptLogging ? .warning : .info,
             "event=dns_forwarding_summary requests=\(snapshot.requests) " +
             "peak_inflight=\(snapshot.peakInFlight) " +
             "primary_success=\(snapshot.primarySuccesses) " +

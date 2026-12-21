@@ -132,7 +132,7 @@ actor InstallerCoordinator {
       detached: false
     )
     let source = "do shell script \(Self.appleScriptQuote(command)) with administrator privileges"
-    AppLog.info("event=privileged_installer action=install phase=started")
+    AppLog.notice("event=privileged_installer action=install phase=started")
     let result = try await Self.runAppleScript(source)
     guard result.status == 0 else {
       let message = result.output
@@ -140,7 +140,7 @@ actor InstallerCoordinator {
         && (message.contains("(-128)")
           || message.localizedCaseInsensitiveContains("User canceled"))
       {
-        AppLog.info("event=privileged_installer action=install result=cancelled")
+        AppLog.notice("event=privileged_installer action=install result=cancelled")
         throw InstallerCoordinatorError.cancelled
       }
       AppLog.error(
@@ -168,7 +168,7 @@ actor InstallerCoordinator {
         if !daemonWasInstalled {
           do {
             _ = try await control.stopAgentAndRestore()
-            AppLog.info(
+            AppLog.warning(
               "event=privileged_installer action=profile_activate fallback=network_restored")
           } catch {
             AppLog.error(
@@ -179,7 +179,7 @@ actor InstallerCoordinator {
         throw InstallerCoordinatorError.profileRejected
       }
     }
-    AppLog.info("event=privileged_installer action=install result=success")
+    AppLog.notice("event=privileged_installer action=install result=success")
   }
 
   /// Removes only the root-owned MihomoBox installation. The verified
@@ -209,7 +209,7 @@ actor InstallerCoordinator {
       detached: false
     )
     let source = "do shell script \(Self.appleScriptQuote(command)) with administrator privileges"
-    AppLog.info("event=privileged_installer action=uninstall phase=started")
+    AppLog.notice("event=privileged_installer action=uninstall phase=started")
     let result = try await Self.runAppleScript(source)
     guard result.status == 0 else {
       let message = result.output
@@ -217,7 +217,7 @@ actor InstallerCoordinator {
         && (message.contains("(-128)")
           || message.localizedCaseInsensitiveContains("User canceled"))
       {
-        AppLog.info("event=privileged_installer action=uninstall result=cancelled")
+        AppLog.notice("event=privileged_installer action=uninstall result=cancelled")
         throw InstallerCoordinatorError.cancelled
       }
       AppLog.error(
@@ -225,7 +225,7 @@ actor InstallerCoordinator {
       )
       throw InstallerCoordinatorError.failed
     }
-    AppLog.info("event=privileged_installer action=uninstall result=success")
+    AppLog.notice("event=privileged_installer action=uninstall result=success")
   }
 
   private static func runAppleScript(_ source: String) async throws -> (

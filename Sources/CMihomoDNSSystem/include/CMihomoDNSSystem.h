@@ -33,6 +33,11 @@ int mihomo_dns_route_monitor_drain(int descriptor, uint32_t *out_mask);
 /// Classifies a Darwin RTM_* message type. Exposed for parser unit tests.
 uint32_t mihomo_dns_route_event_mask_for_type(uint8_t message_type);
 
+/// Classifies a message by type and, for route messages, by its rtm_flags:
+/// per-destination cloned routes and link-layer (ARP/NDP) entries are not
+/// network changes. Exposed for parser unit tests.
+uint32_t mihomo_dns_route_event_mask_for_message(uint8_t message_type, int route_flags);
+
 // Root-owned utun capabilities. Mutations derive interface identity from the
 // actual kernel-control descriptor; they never accept an arbitrary interface.
 int mihomo_owned_tun_create(void);
