@@ -1211,6 +1211,7 @@ public final class DashboardStore: ObservableObject {
     switch value.lowercased() {
     case "system": "System"
     case "gvisor": "gVisor"
+    case "mips": "Mips"
     default: "Mixed"
     }
   }

@@ -51,6 +51,10 @@ public struct NetworkProfileSettings: Codable, Equatable, Sendable {
         init(_ message: String) { errorDescription = message }
     }
 
+    /// The TUN stacks the bundled core accepts. A profile without `stack:` gets
+    /// the core's default, `mips` since Mihomo v1.19.32.
+    public static let tunStacks = ["mixed", "system", "gvisor", "mips"]
+
     private static let metadata = "# mihomobox-network: "
     private static let begin = "  # mihomobox-app-rules-begin"
     private static let end = "  # mihomobox-app-rules-end"
@@ -84,8 +88,8 @@ public struct NetworkProfileSettings: Codable, Equatable, Sendable {
         guard (1024...65535).contains(mixedPort), ![1054, 1153].contains(mixedPort) else {
             throw InvalidSettings("Mixed port must be 1024–65535 and must not use DNS ports 1054 or 1153.")
         }
-        guard ["mixed", "system", "gvisor"].contains(tunStack) else {
-            throw InvalidSettings("Choose a supported TUN stack: mixed, system or gvisor.")
+        guard Self.tunStacks.contains(tunStack) else {
+            throw InvalidSettings("Choose a supported TUN stack: mixed, system, gvisor or mips.")
         }
         var lines = Self.split(source)
         try Self.validateEditableKeys(lines)

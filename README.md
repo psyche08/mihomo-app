@@ -28,7 +28,8 @@ reference, `minisign` for the temporary 0.7 updater compatibility asset, and
 Compilation is intentionally operator-executed outside agent sandboxes. Use the
 native build command documented in [docs/build-release.md](docs/build-release.md).
 
-The build pins Mihomo `v1.19.30` with one patch (MASQUE CONNECT-UDP), built
+The build pins Mihomo `v1.19.35` with two patches (MASQUE CONNECT-UDP, and
+rebinding after a detached default interface on macOS), built
 reproducibly from a pinned source commit and checked against a pinned SHA-256
 before bundling. MetaCubeXD `v1.271.0` remains pinned as the reproducible design and
 interaction reference for the native UI.
