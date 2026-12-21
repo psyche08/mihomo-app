@@ -407,6 +407,15 @@ final class TrayStateCoordinator: TrayService {
     }
   }
 
+  func setTUNStack(_ stack: String) async throws {
+    try await profileAction {
+      try await self.profiles.setTUNStack(
+        stack,
+        daemonInstalled: Self.daemonInstalled(fileManager: self.fileManager)
+      )
+    }
+  }
+
   func reloadProfile() async throws {
     try await profileAction {
       try await self.profiles.reload(
@@ -924,6 +933,7 @@ enum AppComposition {
       mutationGate: mutationGate,
       appProxyControl: appProxy
     )
+    DashboardStore.shared.configureProfileSettings(tray)
     return LiveAppShellCoordinator(
       trayService: tray,
       components: ComponentSynchronizer(control: control, mutationGate: mutationGate),
@@ -931,3 +941,5 @@ enum AppComposition {
     )
   }
 }
+
+extension TrayStateCoordinator: DashboardProfileSettings {}

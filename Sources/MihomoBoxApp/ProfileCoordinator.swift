@@ -12,6 +12,7 @@ enum ProfileCoordinatorError: Error, LocalizedError, Equatable {
   case profileTooLarge
   case busy
   case validatorUnavailable
+  case noActiveProfile
 
   var errorDescription: String? {
     switch self {
@@ -22,6 +23,7 @@ enum ProfileCoordinatorError: Error, LocalizedError, Equatable {
     case .profileTooLarge: "the profile must be between 1 byte and 16 MiB"
     case .busy: "another profile operation is already running"
     case .validatorUnavailable: "the bundled Mihomo validator is unavailable"
+    case .noActiveProfile: "there is no active profile to change"
     }
   }
 }
@@ -199,6 +201,36 @@ actor ProfileCoordinator {
         } catch {
           return Self.editorMessage(for: error)
         }
+      }
+      return localList()
+    }
+  }
+
+  /// Rewrites only the active profile's `tun.stack`, then applies it through
+  /// the same validation and transaction as the editor's Validate & Apply.
+  func setTUNStack(_ stack: String, daemonInstalled: Bool) async throws -> ProfileList {
+    try await withOperation {
+      let active =
+        daemonInstalled
+        ? try await control.listProfiles().activeProfile
+        : localList().activeProfile
+      guard let active else { throw ProfileCoordinatorError.noActiveProfile }
+      let name = try Self.validatedName(active)
+      let source = profilesDirectory.appendingPathComponent(name)
+      guard Self.isRegularNonSymlink(source) else {
+        throw ProfileCoordinatorError.invalidFile
+      }
+      guard let contents = String(data: try Self.boundedBytes(at: source), encoding: .utf8) else {
+        throw ProfileCoordinatorError.invalidFile
+      }
+      let edited = try NetworkProfileSettings.applyingTUNStack(stack, to: contents)
+      if edited != contents {
+        try await saveEditedProfile(
+          name: name,
+          bytes: Data(edited.utf8),
+          activate: true,
+          daemonInstalled: daemonInstalled
+        )
       }
       return localList()
     }

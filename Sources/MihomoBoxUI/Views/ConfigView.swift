@@ -198,7 +198,25 @@ public struct ConfigView: View {
         }
 
         settingRow("TUN Mode Stack") {
-          managedValue(store.configuration.tunStack.rawValue)
+          if store.tunStackEditable {
+            Picker(
+              "TUN Mode Stack",
+              selection: Binding(
+                get: { store.configuration.tunStack },
+                set: { stack in Task { await store.setTUNStack(stack) } }
+              )
+            ) {
+              ForEach(DashboardTUNStack.allCases) { stack in
+                Text(stack.rawValue).tag(stack)
+              }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(width: 122)
+            .disabled(store.configAction != nil)
+          } else {
+            managedValue(store.configuration.tunStack.rawValue)
+          }
         }
 
         settingRow("Outbound Interface") {
@@ -206,7 +224,7 @@ public struct ConfigView: View {
         }
 
         Text(
-          "Enhanced TUN remains read-only here. When on, MihomoBox routes traffic through TUN and points macOS Global DNS at its loopback bridge; when off, system DNS is left untouched."
+          "Enhanced TUN remains read-only here. When on, MihomoBox routes traffic through TUN and points macOS Global DNS at its loopback bridge; when off, system DNS is left untouched. Choosing a TUN stack saves it in the active profile and applies the profile."
         )
         .font(.system(size: 10))
         .foregroundStyle(DashboardTheme.muted.opacity(0.72))

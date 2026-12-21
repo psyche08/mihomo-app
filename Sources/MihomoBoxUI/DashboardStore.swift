@@ -55,9 +55,20 @@ public protocol DashboardUpdatePreference: AnyObject {
   func setAutomaticUpdatesEnabled(_ enabled: Bool)
 }
 
+/// Profile edits exposed to the native Config page. The concrete owner remains
+/// in MihomoBoxApp, which validates the edited profile with the bundled core
+/// and applies it through the daemon's profile transaction. The controller
+/// gateway keeps every TUN field unrepresentable.
+@MainActor
+public protocol DashboardProfileSettings: AnyObject {
+  /// Writes `stack` to the active profile's `tun:` section and applies it.
+  func setTUNStack(_ stack: String) async throws
+}
+
 public enum DashboardConfigAction: Equatable, Sendable {
   case updatingAppProxy
   case updatingSettings
+  case updatingTUNStack
   case reloadingConfiguration
   case restartingRuntime
   case flushingFakeIP
@@ -68,6 +79,7 @@ public enum DashboardConfigAction: Equatable, Sendable {
     switch self {
     case .updatingAppProxy: "Applying App Proxy / waiting for macOS approval…"
     case .updatingSettings: "Applying settings…"
+    case .updatingTUNStack: "Applying the TUN stack to the active profile…"
     case .reloadingConfiguration: "Reloading configuration…"
     case .restartingRuntime: "Restarting managed runtime…"
     case .flushingFakeIP: "Flushing Fake-IP cache…"
@@ -121,6 +133,7 @@ public final class DashboardStore: ObservableObject {
   @Published public private(set) var configAction: DashboardConfigAction?
   @Published public private(set) var automaticUpdatesAvailable = false
   @Published public private(set) var automaticUpdatesEnabled = false
+  @Published public private(set) var tunStackEditable = false
   @Published public private(set) var coreVersion = "Mihomo"
   @Published public private(set) var traffic = TrafficSnapshot()
   @Published public private(set) var trafficHistory: [TrafficPoint] = []
@@ -150,6 +163,7 @@ public final class DashboardStore: ObservableObject {
   private let gateway: any DashboardControlGateway
   private let previewMode: Bool
   private weak var updatePreference: (any DashboardUpdatePreference)?
+  private weak var profileSettings: (any DashboardProfileSettings)?
   private var streamTasks: [StreamKind: Task<Void, Never>] = [:]
   private var streamRetryTasks: [StreamKind: Task<Void, Never>] = [:]
   private var streamRetryCounts: [StreamKind: Int] = [:]
@@ -273,6 +287,24 @@ public final class DashboardStore: ObservableObject {
     updatePreference = preference
     automaticUpdatesAvailable = preference.automaticUpdatesAvailable
     automaticUpdatesEnabled = preference.automaticUpdatesEnabled
+  }
+
+  public func configureProfileSettings(_ settings: any DashboardProfileSettings) {
+    profileSettings = settings
+    tunStackEditable = true
+  }
+
+  /// Changes the active profile, not only the running core: the stack survives
+  /// reloads and restarts, and a profile the core rejects is rolled back.
+  public func setTUNStack(_ stack: DashboardTUNStack) async {
+    guard let profileSettings, stack != configuration.tunStack else { return }
+    await performConfigAction(.updatingTUNStack) {
+      try await profileSettings.setTUNStack(stack.profileValue)
+      let snapshot = try await waitForRuntimeSnapshot()
+      apply(snapshot: snapshot)
+      reconcileStreamsForActivePage(restartExisting: true)
+      try await refreshProfileCatalogs()
+    }
   }
 
   public func setAutomaticUpdatesEnabled(_ enabled: Bool) {

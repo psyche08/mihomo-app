@@ -142,6 +142,58 @@ final class NetworkProfileSettingsTests: XCTestCase {
         XCTAssertThrowsError(try NetworkProfileSettings(tunStack: "lwip").applying(to: source))
     }
 
+    func testTUNStackChangeLeavesTheRestOfTheProfileAlone() throws {
+        let commented = source.replacingOccurrences(of: "  stack: system", with: "  stack: system # chosen by hand")
+        let result = try NetworkProfileSettings.applyingTUNStack("mips", to: commented)
+        XCTAssertEqual(result, source.replacingOccurrences(of: "  stack: system", with: "  stack: mips # chosen by hand"))
+
+        let missing = source.replacingOccurrences(of: "  stack: system\n", with: "")
+        XCTAssertEqual(try NetworkProfileSettings.applyingTUNStack("gvisor", to: missing),
+                       source.replacingOccurrences(of: "  enable: true\n  stack: system", with: "  stack: gvisor\n  enable: true"))
+
+        let edited = try NetworkProfileSettings(applicationMode: .bypassSelected,
+                                                applicationPaths: ["/Applications/Safari.app"]).applying(to: source)
+        let restacked = try NetworkProfileSettings.applyingTUNStack("mips", to: edited)
+        let settings = try NetworkProfileSettings.read(from: restacked)
+        XCTAssertEqual(settings.tunStack, "mips")
+        XCTAssertEqual(settings.applicationPaths, ["/Applications/Safari.app"])
+        XCTAssertTrue(restacked.hasPrefix("# mihomobox-network: {"))
+        XCTAssertTrue(restacked.contains("\"tunStack\":\"mips\""))
+        XCTAssertEqual(restacked.components(separatedBy: "\n").count, edited.components(separatedBy: "\n").count)
+
+        XCTAssertThrowsError(try NetworkProfileSettings.applyingTUNStack("lwip", to: source))
+        XCTAssertThrowsError(try NetworkProfileSettings.applyingTUNStack("mips", to: "mixed-port: 7897\n"))
+        XCTAssertThrowsError(try NetworkProfileSettings.applyingTUNStack(
+            "mips", to: source.replacingOccurrences(of: "  stack: system", with: "  stack: system\n  stack: gvisor")))
+    }
+
+    /// The Config page and the network editor offer every stack in
+    /// `tunStacks`; each must pass the bundled core's own validation.
+    func testPinnedCoreAcceptsEveryOfferedTUNStack() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let binary = root.appendingPathComponent(".build/staging/mihomo-aarch64-apple-darwin")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary.path), "pinned Mihomo not staged")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("tun-stack-core-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let profile = "mode: rule\ntun:\n  enable: false\n  stack: system\nrules:\n  - MATCH,DIRECT\n"
+        func validate(_ stack: String) throws -> Int32 {
+            let path = directory.appendingPathComponent("config.yaml")
+            try profile.replacingOccurrences(of: "stack: system", with: "stack: \(stack)")
+                .write(to: path, atomically: true, encoding: .utf8)
+            let process = Process()
+            process.executableURL = binary
+            process.arguments = ["-t", "-d", directory.path, "-f", path.path]
+            process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+            try process.run(); process.waitUntilExit()
+            return process.terminationStatus
+        }
+        for stack in NetworkProfileSettings.tunStacks {
+            XCTAssertEqual(try validate(stack), 0, stack)
+        }
+        XCTAssertNotEqual(try validate("lwip"), 0)
+    }
+
     func testSwitchOffAndOnRetainsSelectionAndRestoresIdenticalRules() throws {
         for mode in [NetworkProfileSettings.ApplicationMode.selectedOnly, .bypassSelected] {
             var settings = NetworkProfileSettings(applicationMode: mode,
